@@ -147,7 +147,11 @@ func TestOmitDrive(t *testing.T) {
 			if strings.Contains(dep, "driveimpl") {
 				t.Errorf("unexpected dep with ts_omit_drive: %q", dep)
 			}
-			if strings.Contains(dep, "webdav") {
+			// Mod: peershare.go (TS_PEER_FILE_SHARE) serves a folder to peers
+			// over golang.org/x/net/webdav. That feature is independent of
+			// Taildrive, so ts_omit_drive must not drop it; any other webdav
+			// dep would still mean Taildrive leaked in.
+			if strings.Contains(dep, "webdav") && !strings.HasPrefix(dep, "golang.org/x/net/webdav") {
 				t.Errorf("unexpected dep with ts_omit_drive: %q", dep)
 			}
 		},
