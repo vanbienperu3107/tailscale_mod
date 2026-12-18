@@ -6,7 +6,10 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"os"
@@ -19,12 +22,23 @@ import (
 	"time"
 
 	esbuild "github.com/evanw/esbuild/pkg/api"
+	"tailscale.com/cmd/tsconnect/wasmbuild"
 )
+
+// lastRawWasmSHA256 is set by buildWasm in non-dev mode after the
+// `go build` step but before wasm-opt runs. build-pkg reads it to
+// emit pkg/build-info.json (see [wasmbuild.BuildInfo]).
+var lastRawWasmSHA256 string
 
 const (
 	devMode  = true
 	prodMode = false
 )
+
+// pnpmPath is the repo's pinned pnpm (see tool/pnpm.rev). Like wasm-opt, it is
+// relative to cmd/tsconnect, which commonSetup makes the working directory
+// before any pnpm command runs.
+const pnpmPath = "../../tool/pnpm"
 
 // commonSetup performs setup that is common to both dev and build modes.
 func commonSetup(dev bool) (*esbuild.BuildOptions, error) {
@@ -33,9 +47,6 @@ func commonSetup(dev bool) (*esbuild.BuildOptions, error) {
 	root, err := findRepoRoot()
 	if err != nil {
 		return nil, err
-	}
-	if *yarnPath == "" {
-		*yarnPath = path.Join(root, "tool", "yarn")
 	}
 	tsConnectDir := filepath.Join(root, "cmd", "tsconnect")
 	if err := os.Chdir(tsConnectDir); err != nil {
@@ -142,14 +153,16 @@ func runEsbuildServe(buildOptions esbuild.BuildOptions) {
 		log.Fatalf("Cannot create esbuild context: %v", err)
 	}
 	result, err := buildContext.Serve(esbuild.ServeOptions{
-		Port:     uint16(port),
+		Port:     int(port),
 		Host:     host,
 		Servedir: "./",
 	})
 	if err != nil {
 		log.Fatalf("Cannot start esbuild server: %v", err)
 	}
-	log.Printf("Listening on http://%s:%d\n", result.Host, result.Port)
+	for _, h := range result.Hosts {
+		log.Printf("Listening on http://%s\n", net.JoinHostPort(h, strconv.Itoa(int(result.Port))))
+	}
 	select {}
 }
 
@@ -228,14 +241,14 @@ func buildWasm(dev bool) ([]byte, error) {
 	// to fail for unclosed files.
 	defer outputFile.Close()
 
-	args := []string{"build", "-tags", "tailscale_go,osusergo,netgo,nethttpomithttp2,omitidna,omitpemdecrypt"}
+	args := []string{"build", "-tags", wasmbuild.Tags()}
 	if !dev {
 		if *devControl != "" {
 			return nil, fmt.Errorf("Development control URL can only be used in dev mode.")
 		}
 		// Omit long paths and debug symbols in release builds, to reduce the
 		// generated WASM binary size.
-		args = append(args, "-trimpath", "-ldflags", "-s -w")
+		args = append(args, "-trimpath", "-ldflags", wasmbuild.ProdLDFlags())
 	} else if *devControl != "" {
 		args = append(args, "-ldflags", fmt.Sprintf("-X 'main.ControlURL=%v'", *devControl))
 	}
@@ -253,13 +266,34 @@ func buildWasm(dev bool) ([]byte, error) {
 	log.Printf("Built wasm in %v\n", time.Since(start).Round(time.Millisecond))
 
 	if !dev {
-		err := runWasmOpt(outputPath)
+		// Capture the raw (pre-wasm-opt) sha256 so build-pkg can write it to
+		// pkg/build-info.json. Tests reproduce this sha256 to detect a stale
+		// pkg/main.wasm without having to re-run wasm-opt.
+		sum, err := sha256File(outputPath)
 		if err != nil {
+			return nil, fmt.Errorf("hashing raw wasm: %w", err)
+		}
+		lastRawWasmSHA256 = sum
+
+		if err := runWasmOpt(outputPath); err != nil {
 			return nil, fmt.Errorf("Cannot run wasm-opt: %w", err)
 		}
 	}
 
 	return os.ReadFile(outputPath)
+}
+
+func sha256File(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func runWasmOpt(path string) error {
@@ -286,13 +320,15 @@ func runWasmOpt(path string) error {
 }
 
 // installJSDeps installs the JavaScript dependencies specified by package.json
+// and pnpm-lock.yaml. The lockfile is never modified; to add or update
+// dependencies, run ./tool/pnpm in cmd/tsconnect directly.
 func installJSDeps() error {
 	log.Printf("Installing JS deps...\n")
-	return runYarn()
+	return runPnpm("install")
 }
 
-func runYarn(args ...string) error {
-	cmd := exec.Command(*yarnPath, args...)
+func runPnpm(args ...string) error {
+	cmd := exec.Command(pnpmPath, args...)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	return cmd.Run()
@@ -315,11 +351,11 @@ func setupEsbuildTailwind(build esbuild.PluginBuild, dev bool) {
 		Filter: "./src/.*\\.css$",
 	}, func(args esbuild.OnLoadArgs) (esbuild.OnLoadResult, error) {
 		start := time.Now()
-		yarnArgs := []string{"--silent", "tailwind", "-i", args.Path}
+		pnpmArgs := []string{"--silent", "exec", "tailwind", "-i", args.Path}
 		if !dev {
-			yarnArgs = append(yarnArgs, "--minify")
+			pnpmArgs = append(pnpmArgs, "--minify")
 		}
-		cmd := exec.Command(*yarnPath, yarnArgs...)
+		cmd := exec.Command(pnpmPath, pnpmArgs...)
 		tailwindOutput, err := cmd.Output()
 		log.Printf("Ran tailwind in %v\n", time.Since(start).Round(time.Millisecond))
 		if err != nil {

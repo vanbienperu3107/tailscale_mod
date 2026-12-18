@@ -51,10 +51,10 @@ func init() {
 }
 
 type derpPingSample struct {
-	RegionID   int     `json:"regionId"`
-	RegionCode string  `json:"regionCode,omitempty"`
-	RTTMs      float64 `json:"rttMs,omitempty"`
-	OK         bool    `json:"ok"`
+	RegionID   tailcfg.DERPRegionID `json:"regionId"`
+	RegionCode string               `json:"regionCode,omitempty"`
+	RTTMs      float64              `json:"rttMs,omitempty"`
+	OK         bool                 `json:"ok"`
 }
 
 type derpPingReport struct {
@@ -117,7 +117,7 @@ func runDerpPingReporter(logf logger.Logf, lb *ipnlocal.LocalBackend, base, secr
 // collision (they carry complete node info). Returns nil if neither source
 // yields any region.
 func mergedPingDERPMap(logf logger.Logf, client *http.Client, base, secret string, nodeDM *tailcfg.DERPMap) *tailcfg.DERPMap {
-	out := &tailcfg.DERPMap{Regions: map[int]*tailcfg.DERPRegion{}}
+	out := &tailcfg.DERPMap{Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{}}
 	if nodeDM != nil {
 		for id, r := range nodeDM.Regions {
 			out.Regions[id] = r
@@ -175,7 +175,7 @@ func pingAllRegions(logf logger.Logf, netMon *netmon.Monitor, dm *tailcfg.DERPMa
 			continue
 		}
 		wg.Add(1)
-		go func(id int, region *tailcfg.DERPRegion) {
+		go func(id tailcfg.DERPRegionID, region *tailcfg.DERPRegion) {
 			defer wg.Done()
 			s := pingRegionOnce(logf, netMon, id, region)
 			mu.Lock()
@@ -187,7 +187,7 @@ func pingAllRegions(logf logger.Logf, netMon *netmon.Monitor, dm *tailcfg.DERPMa
 	return samples
 }
 
-func pingRegionOnce(logf logger.Logf, netMon *netmon.Monitor, regionID int, region *tailcfg.DERPRegion) derpPingSample {
+func pingRegionOnce(logf logger.Logf, netMon *netmon.Monitor, regionID tailcfg.DERPRegionID, region *tailcfg.DERPRegion) derpPingSample {
 	s := derpPingSample{RegionID: regionID, RegionCode: region.RegionCode}
 	priv := key.NewNode()
 	dc := derphttp.NewRegionClient(priv, logf, netMon, func() *tailcfg.DERPRegion {

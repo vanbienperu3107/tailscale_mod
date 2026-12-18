@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"tailscale.com/tstime"
 	"tailscale.com/types/logger"
 )
 
@@ -24,21 +25,21 @@ const (
 	maxFiles = 50
 )
 
-// New returns a logf wrapper that appends to local disk log
-// files on Windows, rotating old log files as needed to stay under
-// file count & byte limits.
-func New(fileBasePrefix, logID string, logf logger.Logf) logger.Logf {
+// New returns a logf wrapper that appends to local disk log files in dir on
+// Windows, creating dir if needed and rotating old log files as needed to
+// stay under file count & byte limits. If dir can't be created, it logs
+// that and returns logf unchanged.
+func New(dir, fileBasePrefix, logID string, logf logger.Logf) logger.Logf {
 	if runtime.GOOS != "windows" {
 		panic("not yet supported on any platform except Windows")
 	}
 	if logf == nil {
 		panic("nil logf")
 	}
-	// Write log files to TS_LOGS_DIR if set (used by portable builds to keep
-	// logs next to the binaries); otherwise default to %ProgramData%\Tailscale\Logs.
-	dir := os.Getenv("TS_LOGS_DIR")
-	if dir == "" {
-		dir = filepath.Join(os.Getenv("ProgramData"), "Tailscale", "Logs")
+	// Mod: TS_LOGS_DIR overrides dir (used by portable builds to keep
+	// logs next to the binaries).
+	if d := os.Getenv("TS_LOGS_DIR"); d != "" {
+		dir = d
 	}
 
 	if err := os.MkdirAll(dir, 0700); err != nil {
@@ -111,13 +112,8 @@ func (w *logFileWriter) appendToFileLocked(out []byte) {
 	}
 	out = removeDatePrefix(out)
 	if w.f != nil {
-		// RFC3339Nano but with a fixed number (3) of nanosecond digits:
-		const formatPre = "2006-01-02T15:04:05"
-		const formatPost = "Z07:00"
-		fmt.Fprintf(w.f, "%s.%03d%s: %s",
-			now.Format(formatPre),
-			now.Nanosecond()/int(time.Millisecond/time.Nanosecond),
-			now.Format(formatPost),
+		fmt.Fprintf(w.f, "%s: %s",
+			now.Format(tstime.DateTTimeMilliZ),
 			out)
 	}
 }

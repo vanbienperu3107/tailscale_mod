@@ -104,8 +104,8 @@ func TestDerpFastPingTimeoutPolicy(t *testing.T) {
 	}
 }
 
-func mkDERPMap(scores map[int]float64, regionIDs ...int) *tailcfg.DERPMap {
-	dm := &tailcfg.DERPMap{Regions: map[int]*tailcfg.DERPRegion{}}
+func mkDERPMap(scores map[tailcfg.DERPRegionID]float64, regionIDs ...tailcfg.DERPRegionID) *tailcfg.DERPMap {
+	dm := &tailcfg.DERPMap{Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{}}
 	for _, id := range regionIDs {
 		dm.Regions[id] = &tailcfg.DERPRegion{RegionID: id}
 	}
@@ -128,32 +128,32 @@ func TestDerpForcedHomeRegion(t *testing.T) {
 	tests := []struct {
 		name   string
 		dm     *tailcfg.DERPMap
-		wantID int
+		wantID tailcfg.DERPRegionID
 		wantOK bool
 	}{
 		{
 			name:   "assigned: one preferred, others penalised",
-			dm:     mkDERPMap(map[int]float64{1001: 0.0001, 1000: pen, 1003: 1e30, 2000: pen}, 1000, 1001, 1003, 2000),
+			dm:     mkDERPMap(map[tailcfg.DERPRegionID]float64{1001: 0.0001, 1000: pen, 1003: 1e30, 2000: pen}, 1000, 1001, 1003, 2000),
 			wantID: 1001, wantOK: true,
 		},
 		{
 			name:   "assigned with default-priority home (score omitted == 1)",
-			dm:     mkDERPMap(map[int]float64{2000: pen}, 1001, 2000),
+			dm:     mkDERPMap(map[tailcfg.DERPRegionID]float64{2000: pen}, 1001, 2000),
 			wantID: 1001, wantOK: true,
 		},
 		{
 			name:   "unassigned base map (globally tuned, no penalty) is not forced",
-			dm:     mkDERPMap(map[int]float64{1001: 0.0001, 1003: 0.000464}, 1000, 1001, 1003, 2000),
+			dm:     mkDERPMap(map[tailcfg.DERPRegionID]float64{1001: 0.0001, 1003: 0.000464}, 1000, 1001, 1003, 2000),
 			wantOK: false,
 		},
 		{
 			name:   "maintenance score is not a penalty",
-			dm:     mkDERPMap(map[int]float64{2000: 9999}, 1001, 2000),
+			dm:     mkDERPMap(map[tailcfg.DERPRegionID]float64{2000: 9999}, 1001, 2000),
 			wantOK: false,
 		},
 		{
 			name:   "multiple assigned (two non-penalised) is not a single force",
-			dm:     mkDERPMap(map[int]float64{1001: 0.0001, 1003: 0.000464, 2000: pen}, 1001, 1003, 2000),
+			dm:     mkDERPMap(map[tailcfg.DERPRegionID]float64{1001: 0.0001, 1003: 0.000464, 2000: pen}, 1001, 1003, 2000),
 			wantOK: false,
 		},
 		{name: "nil map", dm: nil, wantOK: false},
