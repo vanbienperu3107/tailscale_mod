@@ -254,7 +254,7 @@ jobs:
           # 1) CLI passthrough works (ts_include_cli linked into the one binary).
           $v = (& $exe.FullName version 2>&1 | Out-String)
           Write-Host $v
-          if ($v -notmatch "1\.98") { throw "FAIL: node exe 'version' did not print a version (CLI not linked?)" }
+          if ($v -notmatch "(?m)^\d+\.\d+\.\d+") { throw "FAIL: node exe 'version' did not print a version (CLI not linked?)" }
 
           # 2) Daemon mode: the SAME exe run with tailscaled flags IS the daemon.
           $state = Join-Path $env:RUNNER_TEMP "nstate"
