@@ -24,11 +24,13 @@ func TestParseStaticHints(t *testing.T) {
 	}
 }
 
-// With a hint set, lookup must answer from it without touching bootstrap DNS
-// (which is what stalled joins when derp*.tailscale.com was unreachable).
+// With a hint set, Lookup must answer from it without touching bootstrap DNS
+// (which is what stalled joins when derp*.tailscale.com was unreachable). The
+// control host is not a Tailscale name, so the hint must also be consulted
+// before upstream's "only Tailscale hosts" filter, or it would never be used.
 func TestLookupUsesStaticHint(t *testing.T) {
 	t.Setenv(staticHintsEnv, "vpn2.hangocthanh.io.vn=45.119.87.220")
-	ips, err := lookup(context.Background(), "VPN2.hangocthanh.io.vn", t.Logf, nil, nil)
+	ips, err := MakeLookupFunc(t.Logf, nil)(context.Background(), "VPN2.hangocthanh.io.vn")
 	if err != nil {
 		t.Fatalf("lookup: %v", err)
 	}

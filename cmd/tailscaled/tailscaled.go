@@ -18,6 +18,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -44,6 +45,7 @@ import (
 	"tailscale.com/logpolicy"
 	"tailscale.com/logtail"
 	"tailscale.com/net/dns"
+	"tailscale.com/net/dnscache"
 	"tailscale.com/net/dnsfallback"
 	"tailscale.com/net/netmon"
 	"tailscale.com/net/netns"
@@ -52,6 +54,7 @@ import (
 	"tailscale.com/paths"
 	"tailscale.com/safesocket"
 	"tailscale.com/syncs"
+	"tailscale.com/tsconst"
 	"tailscale.com/tsd"
 	"tailscale.com/types/flagtype"
 	"tailscale.com/types/key"
@@ -86,6 +89,16 @@ func defaultTunName() string {
 			// Try TUN, but fall back to userspace networking if needed.
 			// See https://github.com/tailscale/tailscale-synology/issues/35
 			return "tailscale0,userspace-networking"
+		}
+		if buildfeatures.HasNetstack && distro.Get() == distro.Crostini {
+			// cros-garcon NULL-derefs on cold-boot netlink interface
+			// enumeration when tailscale0 is present, preventing the
+			// Crostini container and ChromeOS Terminal from starting
+			// cleanly. Default to userspace-networking until the
+			// upstream ChromiumOS bug is fixed.
+			// See https://github.com/tailscale/tailscale/issues/12090
+			// See https://issuetracker.google.com/issues/517069318
+			return "userspace-networking"
 		}
 	}
 	return "tailscale0"
@@ -122,6 +135,7 @@ var args struct {
 	encryptState        boolFlag
 	statedir            string
 	socketpath          string
+	windowsMode         tsconst.WindowsMode // Windows only
 	birdSocketPath      string
 	verbose             int
 	socksAddr           string // listen address for SOCKS5 server
@@ -131,9 +145,8 @@ var args struct {
 }
 
 var (
-	installSystemDaemon   func([]string) error                      // non-nil on some platforms
-	uninstallSystemDaemon func([]string) error                      // non-nil on some platforms
-	createBIRDClient      func(string) (wgengine.BIRDClient, error) // non-nil on some platforms
+	installSystemDaemon   func([]string) error // non-nil on some platforms
+	uninstallSystemDaemon func([]string) error // non-nil on some platforms
 )
 
 // Note - we use function pointers for subcommands so that subcommands like
@@ -173,6 +186,12 @@ var (
 	hookOutboundProxyListen        feature.Hook[func() proxyStartFunc]
 )
 
+// loadSyspolicy, if set, loads a JSON-file-backed syspolicy source after
+// command-line flags are parsed, using the path from --syspolicy-file. It
+// is set when built without ts_omit_syspolicy (see syspolicy.go), and
+// unset otherwise.
+var loadSyspolicy feature.Hook[func()]
+
 // proxyStartFunc is the type of the function returned by
 // outboundProxyListen, to start the servers on the Listeners
 // started by hookOutboundProxyListen.
@@ -207,12 +226,18 @@ func main() {
 	}
 	flag.StringVar(&args.statedir, "statedir", "", "path to directory for storage of config state, TLS certs, temporary incoming Taildrop files, etc. If empty, it's derived from --state when possible.")
 	flag.StringVar(&args.socketpath, "socket", paths.DefaultTailscaledSocket(), "path of the service unix socket")
+	if runtime.GOOS == "windows" {
+		flag.Func("windows-mode", `how tailscaled is being run: "" (the default) is the Tailscale service or an administrator standing in for it, which must use the default --socket; "dev" is a developer running tailscaled by hand, which listens on \\.\pipe\tailscale-<user SID> by default and only accepts connections from that user`, func(s string) error {
+			args.windowsMode = tsconst.WindowsMode(s)
+			return nil
+		})
+	}
 	if buildfeatures.HasBird {
 		flag.StringVar(&args.birdSocketPath, "bird-socket", "", "path of the bird unix socket")
 	}
 	flag.BoolVar(&printVersion, "version", false, "print version information and exit")
 	flag.BoolVar(&args.disableLogs, "no-logs-no-support", false, "disable log uploads; this also disables any technical support")
-	flag.StringVar(&args.confFile, "config", "", "path to config file, or 'vm:user-data' to use the VM's user-data (EC2)")
+	flag.StringVar(&args.confFile, "config", "", "path to config file, or 'vm:user-data' to use the VM's user-data (EC2); prefix with 'optional:' to boot unconfigured when the source is absent instead of failing")
 	if buildfeatures.HasTPM {
 		flag.Var(&args.hardwareAttestation, "hardware-attestation", `use hardware-backed keys to bind node identity to this device when supported
 by the OS and hardware. Uses TPM 2.0 on Linux and Windows; SecureEnclave on
@@ -220,6 +245,9 @@ macOS and iOS; and Keystore on Android. Only supported for Tailscale nodes that
 store state on filesystem.`)
 	}
 	if f, ok := hookRegisterOutboundProxyFlags.GetOk(); ok {
+		f()
+	}
+	if f, ok := feature.HookRegisterLogSinkFlags.GetOk(); ok {
 		f()
 	}
 
@@ -250,6 +278,10 @@ store state on filesystem.`)
 		}
 	}
 
+	if f, ok := feature.HookLogSink.GetOk(); ok {
+		f() // redirects the default logger (e.g. to syslog) if requested by flags
+	}
+
 	if fd, ok := envknob.LookupInt("TS_PARENT_DEATH_FD"); ok && fd > 2 {
 		go dieOnPipeReadErrorOfFD(fd)
 	}
@@ -268,8 +300,14 @@ store state on filesystem.`)
 		log.SetFlags(0)
 		log.Fatalf("--socket is required")
 	}
+	if runtime.GOOS == "windows" {
+		if err := applyWindowsMode(); err != nil {
+			log.SetFlags(0)
+			log.Fatal(err)
+		}
+	}
 
-	if buildfeatures.HasBird && args.birdSocketPath != "" && createBIRDClient == nil {
+	if buildfeatures.HasBird && args.birdSocketPath != "" && !wgengine.HookNewBird.IsSet() {
 		log.SetFlags(0)
 		log.Fatalf("--bird-socket is not supported on %s", runtime.GOOS)
 	}
@@ -288,6 +326,12 @@ store state on filesystem.`)
 		} else {
 			args.statepath = paths.DefaultTailscaledStateFile()
 		}
+	}
+
+	// If syspolicy is built in, load the JSON syspolicy file (if any) now
+	// so its settings are visible before anything queries them.
+	if f, ok := loadSyspolicy.GetOk(); ok {
+		f()
 	}
 
 	if buildfeatures.HasTPM {
@@ -312,6 +356,38 @@ store state on filesystem.`)
 	if err != nil {
 		log.Fatal(err)
 	}
+}
+
+// applyWindowsMode validates --windows-mode and --socket on Windows and, in
+// dev mode, applies the per-user default socket.
+//
+// Clients trust the default socket because only administrators can create
+// pipes under its prefix. A tailscaled listening anywhere else could be any
+// user's, so it must say so with --windows-mode=dev, which also makes its
+// pipe accessible to that user alone; see [safesocket.ListenCurrentUser].
+func applyWindowsMode() error {
+	switch args.windowsMode {
+	case tsconst.WindowsModeDefault:
+		if !paths.IsWindowsProtectedPipe(args.socketpath) {
+			return fmt.Errorf("--socket=%q is not under %s, the prefix only administrators can create pipes in; the Tailscale service must use the default socket, and a developer running tailscaled by hand must pass --windows-mode=dev", args.socketpath, paths.WindowsProtectedPipePrefix)
+		}
+	case tsconst.WindowsModeDev:
+		socketSet := false
+		flag.Visit(func(f *flag.Flag) {
+			if f.Name == "socket" {
+				socketSet = true
+			}
+		})
+		if !socketSet {
+			args.socketpath = paths.WindowsDevTailscaledSocket()
+			if args.socketpath == "" {
+				return errors.New("--windows-mode=dev: can't determine the current user for the default --socket")
+			}
+		}
+	default:
+		return fmt.Errorf("invalid --windows-mode=%q; valid values are %q (the default, for the Tailscale service) and %q", args.windowsMode, tsconst.WindowsModeDefault, tsconst.WindowsModeDev)
+	}
+	return nil
 }
 
 func trySynologyMigration(p string) error {
@@ -414,11 +490,24 @@ func run() (err error) {
 	// Parse config, if specified, to fail early if it's invalid.
 	var conf *conffile.Config
 	if args.confFile != "" {
-		conf, err = conffile.Load(args.confFile)
-		if err != nil {
+		// An "optional:" prefix (e.g. "optional:vm:user-data") means it's fine
+		// for the config source to be absent: boot unconfigured and let the node
+		// be enrolled interactively instead of failing to start. A config that's
+		// present but invalid still fails, even when optional.
+		path := args.confFile
+		optional := false
+		if p, ok := strings.CutPrefix(path, "optional:"); ok {
+			optional, path = true, p
+		}
+		conf, err = conffile.Load(path)
+		switch {
+		case err == nil:
+			sys.InitialConfig = conf
+		case optional && errors.Is(err, conffile.ErrNoConfig):
+			logf("config: none present at %q; continuing unconfigured", path)
+		default:
 			return fmt.Errorf("error reading config file: %w", err)
 		}
-		sys.InitialConfig = conf
 	}
 
 	var netMon *netmon.Monitor
@@ -433,6 +522,10 @@ func run() (err error) {
 
 	var publicLogID logid.PublicID
 	if buildfeatures.HasLogTail {
+		logpolicy.GetLogTarget.Set(func() string {
+			target, _ := sys.PolicyClientOrDefault().GetString(pkey.LogTarget, "")
+			return target
+		})
 
 		pol := logpolicy.Options{
 			Collection: logtail.CollectionNode,
@@ -465,9 +558,6 @@ func run() (err error) {
 		return nil
 	}
 
-	if envknob.Bool("TS_DEBUG_MEMORY") {
-		logf = logger.RusagePrefixLog(logf)
-	}
 	logf = logger.RateLimitedFn(logf, 5*time.Second, 5, 100)
 
 	if envknob.Bool("TS_PLEASE_PANIC") {
@@ -514,7 +604,14 @@ var sigPipe os.Signal // set by sigpipe.go
 
 // logID may be the zero value if logging is not in use.
 func startIPNServer(ctx context.Context, logf logger.Logf, logID logid.PublicID, sys *tsd.System) error {
-	ln, err := safesocket.Listen(args.socketpath)
+	listen := safesocket.Listen
+	if runtime.GOOS == "windows" && args.windowsMode == tsconst.WindowsModeDev {
+		// The developer's pipe is owned by and open only to the developer,
+		// which lets their CLI tell it apart from another user's pipe of
+		// the same name. See safesocket.ConnectCurrentUserContext.
+		listen = safesocket.ListenCurrentUser
+	}
+	ln, err := listen(args.socketpath)
 	if err != nil {
 		return fmt.Errorf("safesocket.Listen: %v", err)
 	}
@@ -676,12 +773,22 @@ func getLocalBackend(ctx context.Context, logf logger.Logf, logID logid.PublicID
 	if err != nil {
 		return nil, fmt.Errorf("ipnlocal.NewLocalBackend: %w", err)
 	}
+	if onlyNetstack {
+		dialer.UseNetstackForIP = func(ip netip.Addr) bool {
+			_, ok := lb.PeerForIP(ip)
+			return ok
+		}
+	}
 	lb.SetVarRoot(opts.VarRoot)
 	if logPol != nil {
 		lb.SetLogFlusher(logPol.Logtail.StartFlush)
+		lb.SetLogUploader(logPol.Logtail)
 	}
 	if root := lb.TailscaleVarRoot(); root != "" {
 		dnsfallback.SetCachePath(filepath.Join(root, "derpmap.cached.json"), logf)
+		if f, ok := dnscache.HookSetCacheDir.GetOk(); ok {
+			f(filepath.Join(root, "dns-cache"), logf)
+		}
 	}
 	if f, ok := hookConfigureWebClient.GetOk(); ok {
 		f(lb)
@@ -761,9 +868,22 @@ func handleSubnetsInNetstack() bool {
 		return true
 	}
 	switch runtime.GOOS {
-	case "windows", "darwin", "freebsd", "openbsd", "solaris", "illumos":
+	case "windows", "darwin", "openbsd", "solaris", "illumos":
 		// Enable on Windows and tailscaled-on-macOS (this doesn't
-		// affect the GUI clients), and on FreeBSD.
+		// affect the GUI clients).
+		return true
+	case "freebsd":
+		// FreeBSD can route subnets in the kernel and SNAT them with pf,
+		// but that requires anchor references in the host's pf ruleset,
+		// which cannot be inserted at runtime without losing the contents
+		// of tables the ruleset references.
+		//
+		// Keep handling subnets in netstack, which does its own SNAT in
+		// userspace and touches no system state, and let the kernel path be
+		// opted into with TS_DEBUG_NETSTACK_SUBNETS=false. Only that path can
+		// serve --snat-subnet-routes=false, which netstack cannot do because
+		// it must rewrite the source address. The FreeBSD router reads the
+		// same knob to decide whether to touch pf and forwarding sysctls.
 		return true
 	}
 	return false
@@ -793,12 +913,8 @@ func tryEngine(logf logger.Logf, sys *tsd.System, name string) (onlyNetstack boo
 	netstackSubnetRouter := onlyNetstack // but mutated later on some platforms
 	netns.SetEnabled(!onlyNetstack)
 
-	if args.birdSocketPath != "" && createBIRDClient != nil {
-		log.Printf("Connecting to BIRD at %s ...", args.birdSocketPath)
-		conf.BIRDClient, err = createBIRDClient(args.birdSocketPath)
-		if err != nil {
-			return false, fmt.Errorf("createBIRDClient: %w", err)
-		}
+	if buildfeatures.HasBird && args.birdSocketPath != "" {
+		conf.BIRDSocket = args.birdSocketPath
 	}
 	if onlyNetstack {
 		if runtime.GOOS == "linux" && distro.Get() == distro.Synology {
@@ -830,10 +946,12 @@ func tryEngine(logf logger.Logf, sys *tsd.System, name string) (onlyNetstack boo
 			return false, err
 		}
 
-		if runtime.GOOS == "plan9" {
+		if runtime.GOOS == "plan9" || runtime.GOOS == "linux" {
 			// TODO(bradfitz): why don't we do this on all platforms?
 			// TODO(barnstar): we do it on sandboxed darwin now
-			// We should. Doing it just on plan9 for now conservatively.
+			// We should. Doing it just on plan9 and Linux for now conservatively.
+			// Linux needs it for the serve and web client listeners, which
+			// require the Tailscale interface index to bind to.
 			netmon.SetTailscaleInterfaceProps(devName, 0)
 		}
 
@@ -860,7 +978,6 @@ func tryEngine(logf logger.Logf, sys *tsd.System, name string) (onlyNetstack boo
 	if err != nil {
 		return onlyNetstack, err
 	}
-	e = wgengine.NewWatchdog(e)
 	sys.Set(e)
 	sys.NetstackRouter.Set(netstackSubnetRouter)
 
@@ -949,7 +1066,9 @@ func handleTPMFlags() {
 	case !args.hardwareAttestation.set:
 		policyHWAttestation, _ := policyclient.Get().GetBoolean(pkey.HardwareAttestation, false)
 		if err := canUseHardwareAttestation(); err != nil {
-			log.Printf("[unexpected] policy requires hardware attestation, but device does not support it: %v", err)
+			if policyHWAttestation {
+				log.Printf("[unexpected] policy requires hardware attestation, but device does not support it: %v", err)
+			}
 			args.hardwareAttestation.v = false
 		} else {
 			args.hardwareAttestation.v = policyHWAttestation

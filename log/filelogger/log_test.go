@@ -21,7 +21,10 @@ func TestNewHonorsTSLogsDir(t *testing.T) {
 	// was taken from TS_LOGS_DIR (without opening a log file, which would keep a
 	// handle open and break TempDir cleanup on Windows).
 	var gotDir string
-	New("tailscale-test", "TESTLOGID", func(format string, a ...any) {
+	// The caller-supplied dir (upstream's default, <state dir>/Logs) must be
+	// overridden by TS_LOGS_DIR, otherwise portable builds would scatter logs
+	// outside their own folder.
+	New(t.TempDir(), "tailscale-test", "TESTLOGID", func(format string, a ...any) {
 		if msg := fmt.Sprintf(format, a...); strings.HasPrefix(msg, "local disk logdir: ") {
 			gotDir = strings.TrimPrefix(msg, "local disk logdir: ")
 		}

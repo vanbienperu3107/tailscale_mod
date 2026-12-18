@@ -21,7 +21,7 @@ import (
 	"tailscale.com/derp"
 	"tailscale.com/derp/derphttp"
 	"tailscale.com/envknob"
-	"tailscale.com/health"
+	"tailscale.com/feature/buildfeatures"
 	"tailscale.com/net/dnscache"
 	"tailscale.com/net/netcheck"
 	"tailscale.com/net/tsaddr"
@@ -47,12 +47,12 @@ const frameReceiveRecordRate = 5 * time.Second
 // current connection for that regionID is dc. (but dc should not be
 // used to write directly; it's owned by the read/write loops)
 type derpRoute struct {
-	regionID int
+	regionID tailcfg.DERPRegionID
 	dc       *derphttp.Client // don't use directly; see comment above
 }
 
 // removeDerpPeerRoute removes a DERP route entry previously added by addDerpPeerRoute.
-func (c *Conn) removeDerpPeerRoute(peer key.NodePublic, regionID int, dc *derphttp.Client) {
+func (c *Conn) removeDerpPeerRoute(peer key.NodePublic, regionID tailcfg.DERPRegionID, dc *derphttp.Client) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	r2 := derpRoute{regionID, dc}
@@ -64,7 +64,7 @@ func (c *Conn) removeDerpPeerRoute(peer key.NodePublic, regionID int, dc *derpht
 // addDerpPeerRoute adds a DERP route entry, noting that peer was seen
 // on DERP node derpID, at least on the connection identified by dc.
 // See issue 150 for details.
-func (c *Conn) addDerpPeerRoute(peer key.NodePublic, regionID int, dc *derphttp.Client) {
+func (c *Conn) addDerpPeerRoute(peer key.NodePublic, regionID tailcfg.DERPRegionID, dc *derphttp.Client) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	mak.Set(&c.derpRoute, peer, derpRoute{regionID, dc})
@@ -81,7 +81,7 @@ func (c *Conn) addDerpPeerRoute(peer key.NodePublic, regionID int, dc *derphttp.
 // first connection.
 //
 // This can also help nodes from a slow or misbehaving control plane.
-func (c *Conn) fallbackDERPRegionForPeer(peer key.NodePublic) (regionID int) {
+func (c *Conn) fallbackDERPRegionForPeer(peer key.NodePublic) (regionID tailcfg.DERPRegionID) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if dr, ok := c.derpRoute[peer]; ok {
@@ -103,7 +103,7 @@ type activeDerp struct {
 }
 
 var (
-	pickDERPFallbackForTests func() int
+	pickDERPFallbackForTests func() tailcfg.DERPRegionID
 	reSTUNHookForTests       func(why string)
 )
 
@@ -113,7 +113,7 @@ var (
 // checks aren't working).
 //
 // c.mu must NOT be held.
-func (c *Conn) pickDERPFallback() int {
+func (c *Conn) pickDERPFallback() tailcfg.DERPRegionID {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -171,7 +171,7 @@ var checkControlHealthDuringNearestDERPInTests = false
 // region that it selected and set (via setNearestDERP).
 //
 // c.mu must NOT be held.
-func (c *Conn) maybeSetNearestDERP(report *netcheck.Report, force bool) (preferredDERP int) {
+func (c *Conn) maybeSetNearestDERP(report *netcheck.Report, force bool) (preferredDERP tailcfg.DERPRegionID) {
 	// Don't change our PreferredDERP if we don't have a connection to
 	// control; if we don't, then we can't inform peers about a DERP home
 	// change, which breaks all connectivity. Even if this DERP region is
@@ -236,14 +236,14 @@ func (c *Conn) maybeSetNearestDERP(report *netcheck.Report, force bool) (preferr
 // into the netmap at the controlClient mapSession level once there is a stable
 // abstraction to use.
 type HomeDERPChanged struct {
-	Old, New int
+	Old, New tailcfg.DERPRegionID
 }
 
-func (c *Conn) ForceSetNearestDERP(regionID int) int {
+func (c *Conn) ForceSetNearestDERP(regionID tailcfg.DERPRegionID) tailcfg.DERPRegionID {
 	return c.maybeSetNearestDERP(&netcheck.Report{PreferredDERP: regionID}, true)
 }
 
-func (c *Conn) derpRegionCodeLocked(regionID int) string {
+func (c *Conn) derpRegionCodeLocked(regionID tailcfg.DERPRegionID) string {
 	if c.derpMap == nil {
 		return ""
 	}
@@ -256,14 +256,14 @@ func (c *Conn) derpRegionCodeLocked(regionID int) string {
 // setHomeDERPGaugeLocked updates the home DERP gauge metric.
 //
 // c.mu must be held.
-func (c *Conn) setHomeDERPGaugeLocked(derpNum int) {
+func (c *Conn) setHomeDERPGaugeLocked(derpNum tailcfg.DERPRegionID) {
 	if c.homeDERPGauge != nil {
 		c.homeDERPGauge.Set(float64(derpNum))
 	}
 }
 
 // c.mu must NOT be held.
-func (c *Conn) setNearestDERP(derpNum int) (wantDERP bool) {
+func (c *Conn) setNearestDERP(derpNum tailcfg.DERPRegionID) (wantDERP bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.wantDerpLocked() {
@@ -321,7 +321,7 @@ func (c *Conn) startDerpHomeConnectLocked() {
 // DERP region ID.
 //
 // c.mu may be held, but does not need to be.
-func (c *Conn) goDerpConnect(regionID int) {
+func (c *Conn) goDerpConnect(regionID tailcfg.DERPRegionID) {
 	if regionID == 0 {
 		return
 	}
@@ -351,7 +351,7 @@ const derpWriteQueueDepth = 32
 //
 // It returns nil if the network is down, the Conn is closed, or the regionID is
 // not known.
-func (c *Conn) derpWriteChanForRegion(regionID int, peer key.NodePublic) chan derpWriteRequest {
+func (c *Conn) derpWriteChanForRegion(regionID tailcfg.DERPRegionID, peer key.NodePublic) chan derpWriteRequest {
 	if c.networkDown() {
 		return nil
 	}
@@ -405,8 +405,8 @@ func (c *Conn) derpWriteChanForRegion(regionID int, peer key.NodePublic) chan de
 	firstDerp := false
 	if c.activeDerp == nil {
 		firstDerp = true
-		c.activeDerp = make(map[int]activeDerp)
-		c.prevDerp = make(map[int]*syncs.WaitGroupChan)
+		c.activeDerp = make(map[tailcfg.DERPRegionID]activeDerp)
+		c.prevDerp = make(map[tailcfg.DERPRegionID]*syncs.WaitGroupChan)
 	}
 
 	// Note that derphttp.NewRegionClient does not dial the server
@@ -429,6 +429,7 @@ func (c *Conn) derpWriteChanForRegion(regionID int, peer key.NodePublic) chan de
 		return derpMap.Regions[regionID]
 	})
 	dc.HealthTracker = c.health
+	dc.AppName = c.derpAppName
 	if c.extraRootCAs != nil {
 		dc.TLSConfig = &tls.Config{RootCAs: c.extraRootCAs}
 	}
@@ -499,7 +500,7 @@ func (c *Conn) derpWriteChanForRegion(regionID int, peer key.NodePublic) chan de
 // If there's any change, it logs.
 //
 // c.mu must be held.
-func (c *Conn) setPeerLastDerpLocked(peer key.NodePublic, regionID, homeID int) {
+func (c *Conn) setPeerLastDerpLocked(peer key.NodePublic, regionID, homeID tailcfg.DERPRegionID) {
 	if peer.IsZero() {
 		return
 	}
@@ -535,7 +536,7 @@ func (c *Conn) setPeerLastDerpLocked(peer key.NodePublic, regionID, homeID int) 
 // get at the packet contents they need to call copyBuf to copy it
 // out, which also releases the buffer.
 type derpReadResult struct {
-	regionID int
+	regionID tailcfg.DERPRegionID
 	n        int // length of data received
 	src      key.NodePublic
 	// copyBuf is called to copy the data to dst.  It returns how
@@ -548,7 +549,7 @@ type derpReadResult struct {
 
 // runDerpReader runs in a goroutine for the life of a DERP
 // connection, handling received packets.
-func (c *Conn) runDerpReader(ctx context.Context, regionID int, dc *derphttp.Client, wg *syncs.WaitGroupChan, startGate <-chan struct{}) {
+func (c *Conn) runDerpReader(ctx context.Context, regionID tailcfg.DERPRegionID, dc *derphttp.Client, wg *syncs.WaitGroupChan, startGate <-chan struct{}) {
 	defer wg.Decr()
 	defer dc.Close()
 
@@ -706,7 +707,7 @@ var derpKeepAliveSecs = envknob.RegisterInt("TS_DERP_KEEPALIVE_SECS")
 // runDerpKeepAlive periodically pings the DERP connection dc until ctx is done,
 // to keep the underlying TCP/proxy tunnel from being closed for inactivity.
 // It's only started when TS_DERP_KEEPALIVE_SECS > 0.
-func (c *Conn) runDerpKeepAlive(ctx context.Context, regionID int, dc *derphttp.Client, every time.Duration) {
+func (c *Conn) runDerpKeepAlive(ctx context.Context, regionID tailcfg.DERPRegionID, dc *derphttp.Client, every time.Duration) {
 	t := time.NewTicker(every)
 	defer t.Stop()
 	for {
@@ -746,17 +747,17 @@ func derpPingOnce(ctx context.Context, timeout time.Duration, ping func(context.
 // region không bị phạt (score bình thường) chính là region được gán. Chỉ coi là
 // ÉP khi CÓ region bị phạt VÀ đúng một region không bị phạt (một home xác định).
 // ok=false nghĩa là node không có assignment tường minh -> dùng auto-select thường.
-func derpForcedHomeRegion(dm *tailcfg.DERPMap) (regionID int, ok bool) {
+func derpForcedHomeRegion(dm *tailcfg.DERPMap) (regionID tailcfg.DERPRegionID, ok bool) {
 	if dm == nil || len(dm.Regions) == 0 {
 		return 0, false
 	}
-	var scores map[int]float64
+	var scores map[tailcfg.DERPRegionID]float64
 	if dm.HomeParams != nil {
 		scores = dm.HomeParams.RegionScore
 	}
 	anyPenalized := false
 	nonPenalizedCount := 0
-	nonPenalizedID := 0
+	var nonPenalizedID tailcfg.DERPRegionID
 	for id := range dm.Regions {
 		s := 1.0 // score omitted trong DERPMap == 1.0 (không phạt, không ưu tiên)
 		if v, has := scores[id]; has {
@@ -789,7 +790,7 @@ func derpForcedShouldStick(failSince, now time.Time) bool {
 // Measured RTT is stored in c.derpPingLatency[regionID] so callers can
 // query it via c.DERPPingLatency(). A goroutine running RecvDetail must be
 // active to handle pong responses; runDerpReader provides this.
-func (c *Conn) runDerpFastPing(ctx context.Context, regionID int, dc *derphttp.Client, startGate <-chan struct{}) {
+func (c *Conn) runDerpFastPing(ctx context.Context, regionID tailcfg.DERPRegionID, dc *derphttp.Client, startGate <-chan struct{}) {
 	select {
 	case <-startGate:
 	case <-ctx.Done():
@@ -918,23 +919,31 @@ func (c *Conn) runDerpWriter(ctx context.Context, dc *derphttp.Client, ch <-chan
 	}
 }
 
-func (c *connBind) receiveDERP(buffs [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {
-	if s := c.Conn.health.ReceiveFuncStats(health.ReceiveDERP); s != nil {
-		s.Enter()
-		defer s.Exit()
+func (c *connBind) mkReceiveDERPFunc() conn.ReceiveFunc {
+	healthItem := c.health.ReceiveFuncStats(receiveDERPName)
+	if !buildfeatures.HasHealth || healthItem == nil {
+		return c.receiveDERP
 	}
+	return func(slab []byte, packets []conn.ReceivedPacket) (int, error) {
+		healthItem.Enter()
+		defer healthItem.Exit()
+		return c.receiveDERP(slab, packets)
+	}
+}
 
+func (c *connBind) receiveDERP(slab []byte, packets []conn.ReceivedPacket) (int, error) {
 	for dm := range c.derpRecvCh {
 		if c.isClosed() {
 			break
 		}
-		n, ep := c.processDERPReadResult(dm, buffs[0])
+		n, ep := c.processDERPReadResult(dm, slab)
 		if n == 0 {
 			// No data read occurred. Wait for another packet.
 			continue
 		}
-		sizes[0] = n
-		eps[0] = ep
+		packets[0].Size = n
+		packets[0].Offset = 0
+		packets[0].Endpoint = ep
 		return 1, nil
 	}
 	return 0, net.ErrClosed
@@ -944,7 +953,7 @@ func (c *Conn) processDERPReadResult(dm derpReadResult, b []byte) (n int, ep *en
 	if dm.copyBuf == nil {
 		return 0, nil
 	}
-	var regionID int
+	var regionID tailcfg.DERPRegionID
 	n, regionID = dm.n, dm.regionID
 	ncopy := dm.copyBuf(b)
 	if ncopy != n {
@@ -988,7 +997,7 @@ func (c *Conn) processDERPReadResult(dm derpReadResult, b []byte) (n int, ep *en
 // SendDERPPacketTo sends an arbitrary packet to the given node key via
 // the DERP relay for the given region. It creates the DERP connection
 // to the region if one doesn't already exist.
-func (c *Conn) SendDERPPacketTo(dstKey key.NodePublic, regionID int, pkt []byte) (sent bool, err error) {
+func (c *Conn) SendDERPPacketTo(dstKey key.NodePublic, regionID tailcfg.DERPRegionID, pkt []byte) (sent bool, err error) {
 	return c.sendAddr(
 		netip.AddrPortFrom(tailcfg.DerpMagicIPAddr, uint16(regionID)),
 		dstKey, pkt, false, false)
@@ -1033,7 +1042,7 @@ func (c *Conn) setDERPMap(dm *tailcfg.DERPMap, doReStun bool) {
 		}
 		dm = &tailcfg.DERPMap{
 			OmitDefaultRegions: true,
-			Regions: map[int]*tailcfg.DERPRegion{
+			Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{
 				999: {
 					RegionID: 999,
 					Nodes: []*tailcfg.DERPNode{{
@@ -1150,7 +1159,7 @@ func (c *Conn) maybeCloseDERPsOnRebind(okayLocalIPs []netip.Prefix) {
 // why is a reason for logging.
 //
 // c.mu must be held.
-func (c *Conn) closeOrReconnectDERPLocked(regionID int, why string) {
+func (c *Conn) closeOrReconnectDERPLocked(regionID tailcfg.DERPRegionID, why string) {
 	c.closeDerpLocked(regionID, why)
 	if !c.privateKey.IsZero() && c.myDerp == regionID {
 		c.startDerpHomeConnectLocked()
@@ -1159,7 +1168,7 @@ func (c *Conn) closeOrReconnectDERPLocked(regionID int, why string) {
 
 // c.mu must be held.
 // It is the responsibility of the caller to call logActiveDerpLocked after any set of closes.
-func (c *Conn) closeDerpLocked(regionID int, why string) {
+func (c *Conn) closeDerpLocked(regionID tailcfg.DERPRegionID, why string) {
 	if ad, ok := c.activeDerp[regionID]; ok {
 		c.logf("magicsock: closing connection to derp-%v (%v), age %v", regionID, why, time.Since(ad.createTime).Round(time.Second))
 		go ad.c.Close()
@@ -1178,14 +1187,14 @@ func (c *Conn) logActiveDerpLocked() {
 			return
 		}
 		buf.WriteString(":")
-		c.foreachActiveDerpSortedLocked(func(node int, ad activeDerp) {
+		c.foreachActiveDerpSortedLocked(func(node tailcfg.DERPRegionID, ad activeDerp) {
 			fmt.Fprintf(buf, " derp-%d=cr%v,wr%v", node, simpleDur(now.Sub(ad.createTime)), simpleDur(now.Sub(*ad.lastWrite)))
 		})
 	}))
 }
 
 // c.mu must be held.
-func (c *Conn) foreachActiveDerpSortedLocked(fn func(regionID int, ad activeDerp)) {
+func (c *Conn) foreachActiveDerpSortedLocked(fn func(regionID tailcfg.DERPRegionID, ad activeDerp)) {
 	if len(c.activeDerp) < 2 {
 		for id, ad := range c.activeDerp {
 			fn(id, ad)
@@ -1251,7 +1260,7 @@ func (c *Conn) DERPs() int {
 	return len(c.activeDerp)
 }
 
-func (c *Conn) derpRegionCodeOfIDLocked(regionID int) string {
+func (c *Conn) derpRegionCodeOfIDLocked(regionID tailcfg.DERPRegionID) string {
 	if c.derpMap == nil {
 		return ""
 	}
@@ -1361,7 +1370,7 @@ func derpRegionIsDead(failSince time.Time, hasFailSince bool, now time.Time) boo
 // điều đúng trong hầu hết trường hợp. Nhưng khi region hiện tại đã chết hẳn
 // (myDerpDead), phải chọn region KHÁC, nếu không client bám mãi vào một relay
 // không tới được. pickRandom được truyền vào để test tất định.
-func pickDERPFallbackID(ids []int, myDerp int, myDerpDead bool, pickRandom func(n int) int) int {
+func pickDERPFallbackID(ids []tailcfg.DERPRegionID, myDerp tailcfg.DERPRegionID, myDerpDead bool, pickRandom func(n int) int) tailcfg.DERPRegionID {
 	if len(ids) == 0 {
 		return 0
 	}
@@ -1370,7 +1379,7 @@ func pickDERPFallbackID(ids []int, myDerp int, myDerpDead bool, pickRandom func(
 	}
 	if myDerpDead {
 		// Loại region đã chết; chỉ khi không còn lựa chọn nào khác mới quay lại nó.
-		alive := make([]int, 0, len(ids))
+		alive := make([]tailcfg.DERPRegionID, 0, len(ids))
 		for _, id := range ids {
 			if id != myDerp {
 				alive = append(alive, id)

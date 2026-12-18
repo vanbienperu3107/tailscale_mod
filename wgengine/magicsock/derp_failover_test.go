@@ -8,6 +8,8 @@ import (
 	"errors"
 	"testing"
 	"time"
+
+	"tailscale.com/tailcfg"
 )
 
 // TestDerpPingErrIsNotConnected khoá việc nhận diện lỗi "chưa nối xong".
@@ -145,18 +147,18 @@ func TestPickDERPFallbackID(t *testing.T) {
 
 	tests := []struct {
 		name     string
-		ids      []int
-		myDerp   int
+		ids      []tailcfg.DERPRegionID
+		myDerp   tailcfg.DERPRegionID
 		dead     bool
-		want     int
-		wantNot  int
+		want     tailcfg.DERPRegionID
+		wantNot  tailcfg.DERPRegionID
 		hasNotWa bool
 	}{
 		{name: "không có region nào", ids: nil, myDerp: 1001, want: 0},
-		{name: "home còn sống thì giữ nguyên", ids: []int{1001, 1003}, myDerp: 1001, dead: false, want: 1001},
-		{name: "chưa có home thì chọn từ danh sách", ids: []int{1001, 1003}, myDerp: 0, want: 1001},
-		{name: "home chết -> chọn region khác", ids: []int{1001, 1003}, myDerp: 1001, dead: true, want: 1003},
-		{name: "home chết, chỉ còn chính nó -> đành giữ", ids: []int{1001}, myDerp: 1001, dead: true, want: 1001},
+		{name: "home còn sống thì giữ nguyên", ids: []tailcfg.DERPRegionID{1001, 1003}, myDerp: 1001, dead: false, want: 1001},
+		{name: "chưa có home thì chọn từ danh sách", ids: []tailcfg.DERPRegionID{1001, 1003}, myDerp: 0, want: 1001},
+		{name: "home chết -> chọn region khác", ids: []tailcfg.DERPRegionID{1001, 1003}, myDerp: 1001, dead: true, want: 1003},
+		{name: "home chết, chỉ còn chính nó -> đành giữ", ids: []tailcfg.DERPRegionID{1001}, myDerp: 1001, dead: true, want: 1001},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -173,7 +175,7 @@ func TestPickDERPFallbackID(t *testing.T) {
 // của region chết trong danh sách nhiều region, đảm bảo không có thứ tự nào làm
 // lọt region chết ra ngoài.
 func TestPickDERPFallbackIDNeverReturnsDeadWhenAlternativesExist(t *testing.T) {
-	ids := []int{999, 1001, 1003, 2000}
+	ids := []tailcfg.DERPRegionID{999, 1001, 1003, 2000}
 	const dead = 1003
 	for pick := 0; pick < len(ids); pick++ {
 		got := pickDERPFallbackID(ids, dead, true, func(n int) int { return pick % n })

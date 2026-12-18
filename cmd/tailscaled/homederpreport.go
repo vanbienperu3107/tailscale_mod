@@ -21,6 +21,7 @@ import (
 
 	"tailscale.com/envknob"
 	"tailscale.com/ipn/ipnlocal"
+	"tailscale.com/tailcfg"
 	"tailscale.com/types/logger"
 )
 
@@ -39,11 +40,11 @@ func init() {
 }
 
 type homeDerpReport struct {
-	MAC                 string  `json:"mac"`
-	Hostname            string  `json:"hostname"`
-	HomeRegionID        int     `json:"homeRegionId,omitempty"`
-	HomeRegionCode      string  `json:"homeRegionCode,omitempty"`
-	ControllerLatencyMs float64 `json:"controllerLatencyMs,omitempty"`
+	MAC                 string               `json:"mac"`
+	Hostname            string               `json:"hostname"`
+	HomeRegionID        tailcfg.DERPRegionID `json:"homeRegionId,omitempty"`
+	HomeRegionCode      string               `json:"homeRegionCode,omitempty"`
+	ControllerLatencyMs float64              `json:"controllerLatencyMs,omitempty"`
 }
 
 // startHomeDerpReporter starts the reporter goroutine. Falls back to
