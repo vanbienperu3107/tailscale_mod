@@ -1,0 +1,2 @@
+# Windows scripts must ship with CRLF line endings inside the zip.
+*.bat       text eol=crlf

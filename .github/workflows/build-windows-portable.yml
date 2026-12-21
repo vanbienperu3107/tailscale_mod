@@ -207,6 +207,8 @@ jobs:
           mkdir -p "dist/${proxy}"
           cp "build/node/tailscale-node-proxy.exe" "dist/${proxy}/tailscale-node-proxy.exe"
           cp release/windows-portable/proxy.conf    "dist/${proxy}/proxy.conf"
+          # Scripts so an admin can install/remove the run-at-boot SYSTEM mode.
+          cp release/windows-node-proxy/*.bat       "dist/${proxy}/"
           ( cd dist && zip -rq "${proxy}.zip" "${proxy}" )
 
           # --- Full-VPN installer (unchanged: registers the tailscaled service) ---
