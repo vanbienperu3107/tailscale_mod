@@ -21,6 +21,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"os/user"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -4999,6 +5000,13 @@ func (b *LocalBackend) CheckIPNConnectionAllowed(actor ipnauth.Actor) error {
 		// The connection is from the current user; allow it.
 		return nil
 	}
+	// Mod: also allow the user tailscaled itself runs as, like SYSTEM above.
+	// A node daemon started by a plain user (--windows-mode=dev) may load
+	// state whose profile belongs to the admin who ran it elevated before;
+	// without this its own user's CLI (status, up) is rejected forever.
+	if uid == processUserID() {
+		return nil
+	}
 
 	// The connection is from a different user; block it.
 	var reason string
@@ -5011,6 +5019,16 @@ func (b *LocalBackend) CheckIPNConnectionAllowed(actor ipnauth.Actor) error {
 		reason, b.tryLookupUserName(string(b.pm.CurrentUserID())),
 		b.tryLookupUserName(string(uid)))
 }
+
+// processUserID returns the user ID (the SID on Windows) that this process
+// runs as, or "" if unknown. A var so tests can stub it.
+var processUserID = sync.OnceValue(func() ipn.WindowsUserID {
+	u, err := user.Current()
+	if err != nil {
+		return ""
+	}
+	return ipn.WindowsUserID(u.Uid)
+})
 
 // tryLookupUserName tries to look up the username for the uid.
 // It returns the username on success, or the UID on failure.
