@@ -15,6 +15,8 @@
 //   <exe> userspace  -> run userspace (no driver; use `<exe> ping` / SOCKS5).
 //   <exe> install    -> register autostart.
 //   <exe> uninstall  -> bring the node down and remove autostart.
+//   <exe> install-service   -> (Windows, admin once) run as SYSTEM at boot.
+//   <exe> uninstall-service -> (Windows) remove the SYSTEM install.
 //   <exe> stop       -> bring the node down.
 //   <exe> id         -> print {mac, salt, hostname} for dashboard pre-approval.
 //   <exe> enroll     -> one-shot enrollment probe (pending/approved/denied).
@@ -222,6 +224,12 @@ func maybeRunNode() bool {
 	case "uninstall", "remove":
 		nodeUninstall()
 		return true
+	case "install-service":
+		nodeInstallService(args[1:])
+		return true
+	case "uninstall-service":
+		nodeUninstallService(args[1:])
+		return true
 	case "tun", "vpn", "full":
 		// Real VPN interface: OS ping + all apps route via the tailnet.
 		runNodeLauncher(true)
@@ -290,16 +298,22 @@ func nodeWantsTun(explicit string) bool {
 }
 
 func runNodeLauncher(tun bool) {
-	// The Windows node exe carries a requireAdministrator manifest, so Windows
-	// elevates it at launch (one UAC prompt) and the daemon child inherits admin
-	// — needed to create the LocalAPI named pipe. No runtime self-relaunch.
-	// Free the pipe from any previously-running tailscaled first (Windows only).
-	nodeKillConflicting()
-
+	// The Windows portable/vpn exes carry a requireAdministrator manifest, so
+	// Windows elevates them at launch (one UAC prompt) and the daemon child
+	// inherits admin — needed to create the default LocalAPI named pipe. The
+	// proxy exe is asInvoker: it runs as a plain user and its daemon uses a
+	// per-user pipe instead (nodeDaemonModeArgs). No runtime self-relaunch.
 	exe, err := os.Executable()
 	if err != nil {
 		log.Fatalf("node: cannot find own path: %v", err)
 	}
+	// Machine already has the SYSTEM install: don't start a second node.
+	// Checked before nodeKillConflicting so a user's copy never kills anything.
+	if nodeServiceGuard(exe) {
+		return
+	}
+	// Free the pipe from any previously-running tailscaled first (Windows only).
+	nodeKillConflicting()
 	dir := filepath.Dir(exe)
 	logDir := filepath.Join(dir, "state", "logs")
 
@@ -477,6 +491,7 @@ func nodeRunDaemonOnce(exe, stateDir, logDir string, env []string, tun bool) err
 	// derp*.tailscale.com bootstrap-DNS lines only appear as a fallback when the
 	// OS DNS is down; with normal connectivity they never fire.)
 	dArgs := []string{"--statedir=" + stateDir, "--verbose=1", "--no-logs-no-support"}
+	dArgs = append(dArgs, nodeDaemonModeArgs()...) // Windows non-admin: per-user pipe
 	if tun {
 		dArgs = append(dArgs, "--tun="+nodeTunName(runtime.GOOS))
 	} else {
@@ -629,6 +644,13 @@ func nodeEnsureAutostart(exe string) {
 	if runtime.GOOS != "windows" {
 		return // Linux: dùng `<exe> install` (systemd user unit)
 	}
+	if nodeIsServiceExe(exe) {
+		return // bản SYSTEM: task TailscaleNodeService đã lo khởi động
+	}
+	if !nodeIsElevated() {
+		nodeEnsureUserAutostart(exe) // bản proxy chạy bằng quyền user
+		return
+	}
 	existed := exec.Command("schtasks", "/Query", "/TN", nodeAutostartTaskName).Run() == nil
 	out, err := exec.Command("schtasks", nodeAutostartArgs(exe)...).CombinedOutput()
 	if err != nil {
@@ -650,6 +672,14 @@ func nodeInstall() {
 	}
 	switch runtime.GOOS {
 	case "windows":
+		if !nodeIsElevated() {
+			// Plain user (proxy exe): HKCU Run, no admin needed.
+			if err := nodeSetUserRun(exe); err != nil {
+				log.Fatalf("install: write HKCU Run: %v", err)
+			}
+			log.Printf("node: autostart installed for this user (HKCU Run '%s'). For start at boot as SYSTEM: `%s install-service` (admin once).", nodeUserRunValue, exe)
+			return
+		}
 		// Scheduled task at logon, highest privileges (no UAC prompt at start).
 		c := exec.Command("schtasks", nodeAutostartArgs(exe)...)
 		c.Stdout, c.Stderr = os.Stdout, os.Stderr
@@ -719,6 +749,7 @@ func nodeUninstall() {
 		} else {
 			log.Printf("node: autostart removed (Task Scheduler task 'TailscaleNode' deleted).")
 		}
+		nodeDeleteUserRun()
 		// Best-effort: stop any daemon still holding the LocalAPI pipe.
 		nodeKillConflicting()
 	case "darwin":
