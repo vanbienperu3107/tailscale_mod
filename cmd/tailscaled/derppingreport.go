@@ -88,7 +88,7 @@ func runDerpPingReporter(logf logger.Logf, lb *ipnlocal.LocalBackend, base, secr
 	var mac macResolver
 	var post reportPostState
 	netMon := netmon.NewStatic()
-	client := &http.Client{Timeout: derpPingHTTPTimeout}
+	client := nodeHTTPClient(derpPingHTTPTimeout)
 	t := time.NewTicker(derpPingReportInterval)
 	defer t.Stop()
 	for {

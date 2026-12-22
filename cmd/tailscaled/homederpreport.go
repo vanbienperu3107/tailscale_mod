@@ -73,7 +73,7 @@ func runHomeDerpReporter(logf logger.Logf, lb *ipnlocal.LocalBackend, base, secr
 	// rejected 400). Retry each tick until we have a real one. See reporterutil.go.
 	var mac macResolver
 	var post reportPostState
-	client := &http.Client{Timeout: homeDerpHTTPTimeout}
+	client := nodeHTTPClient(homeDerpHTTPTimeout)
 	t := time.NewTicker(homeDerpReportInterval)
 	defer t.Stop()
 	for {
