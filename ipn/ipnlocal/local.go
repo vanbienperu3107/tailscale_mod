@@ -4982,13 +4982,28 @@ func (b *LocalBackend) State() ipn.State {
 func (b *LocalBackend) CheckIPNConnectionAllowed(actor ipnauth.Actor) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.pm.CurrentUserID() == "" {
-		// There's no "current user" yet; allow the connection.
-		return nil
-	}
 	// Always allow Windows SYSTEM user to connect,
 	// even if Tailscale is currently being used by another user.
 	if actor.IsLocalSystem() {
+		return nil
+	}
+	// Mod: when tailscaled itself runs as SYSTEM (the `install-service`
+	// deployment), treat the machine as SYSTEM's server-mode machine from the
+	// very first connection, even before b.pm.CurrentUserID() is ever pinned.
+	// SYSTEM's own `up`/enroll calls never call SetCurrentUser (see
+	// ipnserver.addActiveHTTPRequest), so CurrentUserID() stays "" forever;
+	// without this check, the "no current user yet" branch below would let
+	// the first OTHER Windows user's connection (e.g. a plain `status`
+	// check) silently become the "current user", which makes
+	// resolveBestProfileLocked look up their own (non-existent) profile and
+	// disconnect the tunnel SYSTEM just enrolled.
+	const windowsSystemUID = ipn.WindowsUserID("S-1-5-18")
+	if processUserID() == windowsSystemUID && actor.UserID() != windowsSystemUID {
+		return fmt.Errorf("Tailscale running in server mode (SYSTEM); connection from %q not allowed",
+			b.tryLookupUserName(string(actor.UserID())))
+	}
+	if b.pm.CurrentUserID() == "" {
+		// There's no "current user" yet; allow the connection.
 		return nil
 	}
 
