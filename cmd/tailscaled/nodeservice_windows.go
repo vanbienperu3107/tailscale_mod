@@ -30,6 +30,9 @@ func nodeIsElevated() bool { return winutil.IsCurrentProcessElevated() }
 // nodeDaemonModeArgs: cờ --windows-mode cho daemon con, xem nodeWindowsModeArgs.
 func nodeDaemonModeArgs() []string { return nodeWindowsModeArgs(nodeIsElevated()) }
 
+// nodeServiceDir/nodeServiceExePath: vị trí MẶC ĐỊNH, dùng khi `install-service`
+// không được cho tham số. Đường dẫn thật sự đang cài (nếu anh chọn tên/thư mục
+// khác) nằm ở nodeInstalledServicePath, đọc từ registry.
 func nodeServiceDir() string {
 	pf := os.Getenv("ProgramFiles")
 	if pf == "" {
@@ -40,8 +43,40 @@ func nodeServiceDir() string {
 
 func nodeServiceExePath() string { return filepath.Join(nodeServiceDir(), nodeServiceExeName) }
 
-// nodeIsServiceExe: exe này chính là bản cài SYSTEM trong Program Files.
-func nodeIsServiceExe(exe string) bool { return strings.EqualFold(exe, nodeServiceExePath()) }
+// nodeInstalledServicePath đọc đường dẫn exe mà `install-service` đã cài, từ
+// HKLM (chỉ admin ghi được, nên user thường không tự xưng "đã cài service" để
+// né guard). Trả "" nếu máy chưa cài.
+func nodeInstalledServicePath() string {
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, nodeServiceRegKey, registry.QUERY_VALUE)
+	if err != nil {
+		return ""
+	}
+	defer k.Close()
+	v, _, err := k.GetStringValue(nodeServiceRegValue)
+	if err != nil {
+		return ""
+	}
+	return v
+}
+
+func nodeSetInstalledServicePath(path string) error {
+	k, _, err := registry.CreateKey(registry.LOCAL_MACHINE, nodeServiceRegKey, registry.SET_VALUE)
+	if err != nil {
+		return err
+	}
+	defer k.Close()
+	return k.SetStringValue(nodeServiceRegValue, path)
+}
+
+func nodeDeleteInstalledServicePath() {
+	_ = registry.DeleteKey(registry.LOCAL_MACHINE, nodeServiceRegKey)
+}
+
+// nodeIsServiceExe: exe này chính là bản cài SYSTEM đã đăng ký ở registry.
+func nodeIsServiceExe(exe string) bool {
+	svc := nodeInstalledServicePath()
+	return svc != "" && strings.EqualFold(exe, svc)
+}
 
 // nodeServiceGuard trả true nếu launcher này phải dừng vì máy đã cài bản
 // SYSTEM. Mọi bản node trên cùng máy dùng chung danh tính (machine key sinh từ
@@ -49,8 +84,8 @@ func nodeIsServiceExe(exe string) bool { return strings.EqualFold(exe, nodeServi
 // headscale và cùng cổng SOCKS5. Bản user cũng tự gỡ autostart HKCU của mình
 // để lần đăng nhập sau không chạy lại.
 func nodeServiceGuard(exe string) bool {
-	svc := nodeServiceExePath()
-	if nodeIsServiceExe(exe) || !nodeFileExists(svc) {
+	svc := nodeInstalledServicePath()
+	if svc == "" || strings.EqualFold(exe, svc) || !nodeFileExists(svc) {
 		return false
 	}
 	log.Printf("node: máy này đã cài node chạy nền bằng SYSTEM (%s), bản %s không chạy thêm để tránh hai node trùng danh tính.", svc, exe)
@@ -96,12 +131,21 @@ func nodeEnsureUserAutostart(exe string) {
 	log.Printf("node: đã bật autostart khi user đăng nhập (HKCU\\%s\\%s) trỏ %s", nodeUserRunKey, nodeUserRunValue, exe)
 }
 
-// nodeRelaunchElevated chạy lại exe với verb đã cho qua UAC ("runas") trong
-// cửa sổ mới, kèm --pause để cửa sổ admin giữ lại cho đọc kết quả.
-func nodeRelaunchElevated(exe, verb string) {
+// nodeRelaunchElevated chạy lại exe với verb và các tham số đã cho (thư mục/tên
+// file anh chọn cho install-service, nếu có) qua UAC ("runas") trong cửa sổ
+// mới, kèm --pause để cửa sổ admin giữ lại cho đọc kết quả.
+func nodeRelaunchElevated(exe, verb string, extraArgs []string) {
 	log.Printf("node: %s cần quyền Administrator, đang xin quyền (UAC)...", verb)
+	parts := append([]string{verb}, extraArgs...)
+	parts = append(parts, "--pause")
+	for i, p := range parts {
+		if strings.ContainsAny(p, ` "`) {
+			parts[i] = `"` + strings.ReplaceAll(p, `"`, `""`) + `"`
+		}
+	}
+	cmdline := strings.Join(parts, " ")
 	err := windows.ShellExecute(0, windows.StringToUTF16Ptr("runas"), windows.StringToUTF16Ptr(exe),
-		windows.StringToUTF16Ptr(verb+" --pause"), windows.StringToUTF16Ptr(filepath.Dir(exe)), windows.SW_SHOWNORMAL)
+		windows.StringToUTF16Ptr(cmdline), windows.StringToUTF16Ptr(filepath.Dir(exe)), windows.SW_SHOWNORMAL)
 	if err != nil {
 		log.Fatalf("node: không xin được quyền Administrator: %v", err)
 	}
@@ -118,33 +162,68 @@ func nodePauseIfAsked(args []string) {
 	}
 }
 
-// nodeInstallService: `<exe> install-service`. Cần admin MỘT lần; sau đó node
-// chạy bằng SYSTEM từ lúc bật máy, user thường không bao giờ thấy UAC.
+// nodeInstallServiceArgs tách tham số dòng lệnh của `install-service`:
+//
+//	<exe> install-service [--pause] [thư_mục_cài] [tên_file.exe]
+//
+// Mặc định (không cho tham số): thư mục là %ProgramFiles%\TailscaleNode, còn
+// tên file GIỮ NGUYÊN tên exe anh đang chạy — đổi tên file nguồn trước khi cài
+// là tên đó được dùng luôn, không cần gõ thêm gì. Cho tham số thứ nhất để tự
+// chọn thư mục, tham số thứ hai để tự chọn tên file khác với exe nguồn.
+// "--pause" (do nodeRelaunchElevated thêm vào khi tự xin UAC) được lọc ra
+// trước, không tính là tham số vị trí.
+func nodeInstallServiceArgs(args []string, origExeName string) (dir, name string) {
+	dir, name = nodeServiceDir(), origExeName
+	if name == "" {
+		name = nodeServiceExeName
+	}
+	var pos []string
+	for _, a := range args {
+		if a != "--pause" {
+			pos = append(pos, a)
+		}
+	}
+	if len(pos) >= 1 && pos[0] != "" {
+		dir = pos[0]
+	}
+	if len(pos) >= 2 && pos[1] != "" {
+		name = pos[1]
+	}
+	return dir, name
+}
+
+// nodeInstallService: `<exe> install-service [thư_mục] [tên_file.exe]`. Cần
+// admin MỘT lần; sau đó node chạy bằng SYSTEM từ lúc bật máy, user thường
+// không bao giờ thấy UAC.
 func nodeInstallService(args []string) {
 	exe, err := os.Executable()
 	if err != nil {
 		log.Fatalf("install-service: cannot find own path: %v", err)
 	}
 	if !nodeIsElevated() {
-		nodeRelaunchElevated(exe, "install-service")
+		nodeRelaunchElevated(exe, "install-service", args)
 		return
 	}
 	defer nodePauseIfAsked(args)
-	if err := nodeDoInstallService(exe); err != nil {
+	dir, name := nodeInstallServiceArgs(args, filepath.Base(exe))
+	if err := nodeDoInstallService(exe, dir, name); err != nil {
 		log.Printf("install-service: LỖI: %v", err)
 		return
 	}
 }
 
-func nodeDoInstallService(exe string) error {
-	dir := nodeServiceDir()
-	dst := nodeServiceExePath()
+func nodeDoInstallService(exe, dir, exeName string) error {
+	dst := filepath.Join(dir, exeName)
 	srcDir := filepath.Dir(exe)
 
-	// Dừng mọi node đang chạy (bản SYSTEM cũ, bản user của mọi user, tailscaled
-	// gốc) trước khi chép đè exe và state.
+	// Dừng mọi node đang chạy (bản SYSTEM cũ — có thể tên/thư mục khác lần cài
+	// trước — bản user của mọi user, tailscaled gốc) trước khi chép đè exe và
+	// state.
 	_ = exec.Command("schtasks", "/End", "/TN", nodeServiceTaskName).Run()
-	_ = exec.Command("taskkill", "/F", "/IM", nodeServiceExeName, "/FI", fmt.Sprintf("PID ne %d", os.Getpid())).Run()
+	if old := nodeInstalledServicePath(); old != "" {
+		_ = exec.Command("taskkill", "/F", "/IM", filepath.Base(old), "/FI", fmt.Sprintf("PID ne %d", os.Getpid())).Run()
+	}
+	_ = exec.Command("taskkill", "/F", "/IM", exeName, "/FI", fmt.Sprintf("PID ne %d", os.Getpid())).Run()
 	nodeKillConflicting()
 
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -185,6 +264,10 @@ func nodeDoInstallService(exe string) error {
 	}
 	log.Printf("node: đã tạo task '%s' (SYSTEM, chạy lúc bật máy) trỏ %s", nodeServiceTaskName, dst)
 
+	if err := nodeSetInstalledServicePath(dst); err != nil {
+		log.Printf("node: CẢNH BÁO: không ghi được registry đánh dấu đã cài (%v); các bản node khác trên máy này có thể không nhận ra và chạy chồng lên.", err)
+	}
+
 	// Gỡ autostart kiểu cũ để không có launcher thứ hai lên lúc đăng nhập. HKCU
 	// của user thường (không phải admin đang cài) do chính bản user tự gỡ khi
 	// thấy bản SYSTEM (nodeServiceGuard).
@@ -202,31 +285,37 @@ func nodeDoInstallService(exe string) error {
 }
 
 // nodeUninstallService: `<exe> uninstall-service`. Dừng và gỡ task SYSTEM, xóa
-// exe trong Program Files. Giữ cấu hình và state (xóa thư mục để reset hẳn).
+// exe đã cài (đường dẫn đọc từ registry, dù anh có đổi tên/thư mục lúc cài).
+// Giữ cấu hình và state (xóa thư mục để reset hẳn).
 func nodeUninstallService(args []string) {
 	exe, err := os.Executable()
 	if err != nil {
 		log.Fatalf("uninstall-service: cannot find own path: %v", err)
 	}
 	if !nodeIsElevated() {
-		nodeRelaunchElevated(exe, "uninstall-service")
+		nodeRelaunchElevated(exe, "uninstall-service", args)
 		return
 	}
 	defer nodePauseIfAsked(args)
+	svc := nodeInstalledServicePath()
+	if svc == "" {
+		svc = nodeServiceExePath() // chưa có registry (bản cũ): thử vị trí mặc định
+	}
 	_ = exec.Command("schtasks", "/End", "/TN", nodeServiceTaskName).Run()
 	if out, err := exec.Command("schtasks", "/Delete", "/TN", nodeServiceTaskName, "/F").CombinedOutput(); err != nil {
 		log.Printf("uninstall-service: không xóa được task %s (%v): %s", nodeServiceTaskName, err, strings.TrimSpace(string(out)))
 	} else {
 		log.Printf("node: đã xóa task '%s'", nodeServiceTaskName)
 	}
-	_ = exec.Command("taskkill", "/F", "/IM", nodeServiceExeName, "/FI", fmt.Sprintf("PID ne %d", os.Getpid())).Run()
+	_ = exec.Command("taskkill", "/F", "/IM", filepath.Base(svc), "/FI", fmt.Sprintf("PID ne %d", os.Getpid())).Run()
 	_ = exec.Command("taskkill", "/IM", "tailscaled.exe", "/F").Run()
-	for _, p := range []string{nodeServiceExePath(), nodeServiceExePath() + ".old"} {
+	for _, p := range []string{svc, svc + ".old"} {
 		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
 			log.Printf("uninstall-service: LỖI: không xóa được %s: %v", p, err)
 		}
 	}
-	log.Printf("node: đã gỡ bản SYSTEM. Cấu hình/state vẫn ở %s (xóa thư mục để reset hẳn).", nodeServiceDir())
+	nodeDeleteInstalledServicePath()
+	log.Printf("node: đã gỡ bản SYSTEM. Cấu hình/state vẫn ở %s (xóa thư mục để reset hẳn).", filepath.Dir(svc))
 }
 
 func nodeUTF16LE(s string) []byte {

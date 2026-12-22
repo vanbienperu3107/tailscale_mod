@@ -10,10 +10,14 @@
 //     pipe riêng cho user (\\.\pipe\tailscale-<SID>), CLI tự tìm ra. Autostart
 //     là khóa HKCU\...\Run của user (user thường ghi được), không cần task.
 //
-//  2. `<exe> install-service` (admin MỘT lần): chép exe vào Program Files và
-//     tạo task chạy bằng SYSTEM lúc bật máy. Từ đó node chạy trước khi đăng
-//     nhập, user không bao giờ thấy UAC. Exe phải nằm ở thư mục user không ghi
-//     được — nếu không, user thay exe là chạy được code bằng quyền SYSTEM.
+//  2. `<exe> install-service [thư_mục] [tên_file.exe]` (admin MỘT lần): chép
+//     exe vào Program Files (mặc định) hoặc thư mục/tên do admin chọn, rồi tạo
+//     task chạy bằng SYSTEM lúc bật máy. Từ đó node chạy trước khi đăng nhập,
+//     user không bao giờ thấy UAC. "Đã cài" được đánh dấu ở registry HKLM (chỉ
+//     admin ghi được), không phụ thuộc đường dẫn/tên cố định, nên tự chọn tên
+//     và thư mục không làm mất khả năng nhận ra "máy này đã có bản SYSTEM".
+//     Dù chọn thư mục nào, nó phải là nơi user thường không ghi được — nếu
+//     không, user thay exe là chạy được code bằng quyền SYSTEM.
 
 package main
 
@@ -26,13 +30,20 @@ const (
 	// nodeServiceTaskName là task SYSTEM do `install-service` tạo. Khác tên với
 	// task ONLOGON cũ (nodeAutostartTaskName) để gỡ cái này không đụng cái kia.
 	nodeServiceTaskName = "TailscaleNodeService"
-	// nodeServiceDirName / nodeServiceExeName: vị trí cố định trong
-	// %ProgramFiles% của bản cài SYSTEM. Tên cố định để mọi bản exe (tải về ở
-	// đâu, tên gì) đều nhận ra được là máy đã cài service.
+	// nodeServiceDirName / nodeServiceExeName: vị trí và tên MẶC ĐỊNH trong
+	// %ProgramFiles% của bản cài SYSTEM, dùng khi `install-service` không được
+	// cho tham số. `install-service <thư_mục> [tên_file.exe]` cho phép anh tự
+	// chọn cả hai; máy nhận ra "đã cài service" qua registry
+	// (nodeServiceRegKey), không phụ thuộc đường dẫn/tên cố định.
 	nodeServiceDirName = "TailscaleNode"
 	nodeServiceExeName = "tailscale-node.exe"
 	// nodeUserRunValue là tên value trong HKCU\...\CurrentVersion\Run.
 	nodeUserRunValue = "TailscaleNode"
+	// nodeServiceRegKey/Value: HKLM lưu đường dẫn exe mà `install-service` vừa
+	// cài — bất kể tên/thư mục do anh chọn. Chỉ admin ghi được HKLM, nên user
+	// thường không tự xưng "đã cài service" để né việc chạy thêm node.
+	nodeServiceRegKey   = `Software\TailscaleNode`
+	nodeServiceRegValue = "ServiceExePath"
 )
 
 // nodeWindowsModeArgs trả về cờ daemon theo quyền của launcher trên Windows.

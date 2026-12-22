@@ -15,7 +15,7 @@
 //   <exe> userspace  -> run userspace (no driver; use `<exe> ping` / SOCKS5).
 //   <exe> install    -> register autostart.
 //   <exe> uninstall  -> bring the node down and remove autostart.
-//   <exe> install-service   -> (Windows, admin once) run as SYSTEM at boot.
+//   <exe> install-service [dir] [name.exe] -> (Windows, admin once) run as SYSTEM at boot.
 //   <exe> uninstall-service -> (Windows) remove the SYSTEM install.
 //   <exe> stop       -> bring the node down.
 //   <exe> id         -> print {mac, salt, hostname} for dashboard pre-approval.
