@@ -42,6 +42,7 @@ import (
 	"time"
 
 	"tailscale.com/hostinfo"
+	"tailscale.com/net/tshttpproxy"
 	"tailscale.com/tailcfg"
 )
 
@@ -326,6 +327,16 @@ func runNodeLauncher(tun bool) {
 	dir := filepath.Dir(exe)
 	logDir := filepath.Join(dir, "state", "logs")
 
+	// proxy.conf cạnh exe cũng là cấu hình proxy cho CHÍNH launcher này (đăng
+	// ký/dò bản cập nhật/báo cáo số liệu — xem nodeHTTPClient). Trước đây chỉ
+	// daemon con đọc được nó (qua TS_PROXY_CONF trong env của daemon); launcher
+	// chạy bằng SYSTEM không có proxy trong biến môi trường của máy (chỉ user
+	// đặt tay mới có) nên các lệnh enroll/update-check gọi thẳng ra ngoài và bị
+	// proxy công ty chặn, dù daemon (đọc đúng proxy.conf) vẫn kết nối được.
+	if pc := filepath.Join(dir, "proxy.conf"); nodeFileExists(pc) {
+		os.Setenv("TS_PROXY_CONF", pc)
+	}
+
 	// This launcher runs unattended via Task Scheduler (nodeInstall), with no
 	// console to see — without this, every "node: ..." line below (self-update,
 	// folder-share, browse-poll, runtime poll) went to a stdout nobody captured.
@@ -414,14 +425,13 @@ func runNodeLauncher(tun bool) {
 	}
 
 	if nodeMode == "proxy" {
+		// TS_PROXY_CONF is already in env via os.Environ() — set once, above,
+		// on the launcher's own environment (also used by nodeHTTPClient).
 		env = append(env,
 			"TS_PEER_HTTP_PROXY="+nodePeerProxy,
 			"TS_DEBUG_ALWAYS_USE_DERP=1",
 			"TS_DERP_KEEPALIVE_SECS="+nodeDERPKeepSec,
 		)
-		if pc := filepath.Join(dir, "proxy.conf"); nodeFileExists(pc) {
-			env = append(env, "TS_PROXY_CONF="+pc)
-		}
 	}
 
 	// Self-update pollers stay in the launcher: applying an update means
@@ -811,6 +821,21 @@ func nodeStop() {
 	log.Printf("node: stopped (daemon exited, VPN routes removed).")
 }
 
+// nodeHTTPClient trả về một http.Client cho các cuộc gọi HTTP của CHÍNH
+// launcher (enroll, dò bản cập nhật, báo cáo số liệu — không phải daemon con,
+// daemon tự đọc proxy.conf qua tshttpproxy nội bộ của nó). Dùng chung một hàm
+// thay vì để mỗi &http.Client{} dùng Transport mặc định (bỏ qua proxy.conf,
+// chỉ theo HTTP_PROXY/HTTPS_PROXY trong env của launcher — máy chạy bằng
+// SYSTEM thường không có hai biến đó, dù user đã đặt cho máy mình, nên các
+// cuộc gọi này gọi thẳng ra ngoài và bị proxy công ty chặn trong khi daemon,
+// đọc đúng proxy.conf, vẫn kết nối được).
+func nodeHTTPClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: &http.Transport{Proxy: tshttpproxy.ProxyFromEnvironment},
+	}
+}
+
 // nodeLoadConfig reads an optional node.conf next to the exe and overrides the
 // baked control host / metrics URL / advertised routes. Format: simple
 // key=value lines, '#' or ';' comments. Missing file → keep baked defaults, so
@@ -907,7 +932,7 @@ func nodeRuntimePollLoop(exe, initialRoutes string) {
 	hostname, _ := os.Hostname() // display hint for the folder-share status report
 	log.Printf("node: runtime poll: starting (dashboard=%s mac=%s, every %s)", nodeMetricsURL, mac, nodeRuntimePollInterval)
 
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := nodeHTTPClient(5 * time.Second)
 	lastRoutes := initialRoutes
 	lastReloadAt := ""
 	consecutiveFails := 0
@@ -1114,7 +1139,7 @@ func nodeRegisterDeviceIdentity(exe string) {
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := nodeHTTPClient(5 * time.Second)
 	resp, err := client.Do(req)
 	if err != nil {
 		log.Printf("node: device-register: request failed: %v", err)
