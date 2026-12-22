@@ -15,6 +15,8 @@
 //   <exe> userspace  -> run userspace (no driver; use `<exe> ping` / SOCKS5).
 //   <exe> install    -> register autostart.
 //   <exe> uninstall  -> bring the node down and remove autostart.
+//   <exe> install-service [dir] [name.exe] -> (Windows, admin once) run as SYSTEM at boot.
+//   <exe> uninstall-service -> (Windows) remove the SYSTEM install.
 //   <exe> stop       -> bring the node down.
 //   <exe> id         -> print {mac, salt, hostname} for dashboard pre-approval.
 //   <exe> enroll     -> one-shot enrollment probe (pending/approved/denied).
@@ -40,6 +42,7 @@ import (
 	"time"
 
 	"tailscale.com/hostinfo"
+	"tailscale.com/net/tshttpproxy"
 	"tailscale.com/tailcfg"
 )
 
@@ -60,6 +63,15 @@ var (
 	// Override per-machine with `accept_routes = off` in node.conf if a machine's
 	// own network genuinely overlaps an advertised route.
 	nodeAcceptRoutes = true
+	// nodeAuthKey (`authkey = ...` in node.conf) is a manual fallback for a
+	// machine with no interactive desktop to complete OIDC login on — notably
+	// `install-service` (runs as SYSTEM): Windows ties a login to the Windows
+	// account that made it, so SYSTEM always needs its OWN login, copied state
+	// from a user-run login notwithstanding. Used once per `up` attempt while
+	// the daemon still needs login (never logged, in case it is a reusable
+	// key); autologin/opportunistic-adopt (api-center) take priority when
+	// configured, since those need no manually-managed key at all.
+	nodeAuthKey = ""
 )
 
 const (
@@ -222,6 +234,12 @@ func maybeRunNode() bool {
 	case "uninstall", "remove":
 		nodeUninstall()
 		return true
+	case "install-service":
+		nodeInstallService(args[1:])
+		return true
+	case "uninstall-service":
+		nodeUninstallService(args[1:])
+		return true
 	case "tun", "vpn", "full":
 		// Real VPN interface: OS ping + all apps route via the tailnet.
 		runNodeLauncher(true)
@@ -290,18 +308,34 @@ func nodeWantsTun(explicit string) bool {
 }
 
 func runNodeLauncher(tun bool) {
-	// The Windows node exe carries a requireAdministrator manifest, so Windows
-	// elevates it at launch (one UAC prompt) and the daemon child inherits admin
-	// — needed to create the LocalAPI named pipe. No runtime self-relaunch.
-	// Free the pipe from any previously-running tailscaled first (Windows only).
-	nodeKillConflicting()
-
+	// The Windows portable/vpn exes carry a requireAdministrator manifest, so
+	// Windows elevates them at launch (one UAC prompt) and the daemon child
+	// inherits admin — needed to create the default LocalAPI named pipe. The
+	// proxy exe is asInvoker: it runs as a plain user and its daemon uses a
+	// per-user pipe instead (nodeDaemonModeArgs). No runtime self-relaunch.
 	exe, err := os.Executable()
 	if err != nil {
 		log.Fatalf("node: cannot find own path: %v", err)
 	}
+	// Machine already has the SYSTEM install: don't start a second node.
+	// Checked before nodeKillConflicting so a user's copy never kills anything.
+	if nodeServiceGuard(exe) {
+		return
+	}
+	// Free the pipe from any previously-running tailscaled first (Windows only).
+	nodeKillConflicting()
 	dir := filepath.Dir(exe)
 	logDir := filepath.Join(dir, "state", "logs")
+
+	// proxy.conf cạnh exe cũng là cấu hình proxy cho CHÍNH launcher này (đăng
+	// ký/dò bản cập nhật/báo cáo số liệu — xem nodeHTTPClient). Trước đây chỉ
+	// daemon con đọc được nó (qua TS_PROXY_CONF trong env của daemon); launcher
+	// chạy bằng SYSTEM không có proxy trong biến môi trường của máy (chỉ user
+	// đặt tay mới có) nên các lệnh enroll/update-check gọi thẳng ra ngoài và bị
+	// proxy công ty chặn, dù daemon (đọc đúng proxy.conf) vẫn kết nối được.
+	if pc := filepath.Join(dir, "proxy.conf"); nodeFileExists(pc) {
+		os.Setenv("TS_PROXY_CONF", pc)
+	}
 
 	// This launcher runs unattended via Task Scheduler (nodeInstall), with no
 	// console to see — without this, every "node: ..." line below (self-update,
@@ -391,14 +425,13 @@ func runNodeLauncher(tun bool) {
 	}
 
 	if nodeMode == "proxy" {
+		// TS_PROXY_CONF is already in env via os.Environ() — set once, above,
+		// on the launcher's own environment (also used by nodeHTTPClient).
 		env = append(env,
 			"TS_PEER_HTTP_PROXY="+nodePeerProxy,
 			"TS_DEBUG_ALWAYS_USE_DERP=1",
 			"TS_DERP_KEEPALIVE_SECS="+nodeDERPKeepSec,
 		)
-		if pc := filepath.Join(dir, "proxy.conf"); nodeFileExists(pc) {
-			env = append(env, "TS_PROXY_CONF="+pc)
-		}
 	}
 
 	// Self-update pollers stay in the launcher: applying an update means
@@ -477,6 +510,7 @@ func nodeRunDaemonOnce(exe, stateDir, logDir string, env []string, tun bool) err
 	// derp*.tailscale.com bootstrap-DNS lines only appear as a fallback when the
 	// OS DNS is down; with normal connectivity they never fire.)
 	dArgs := []string{"--statedir=" + stateDir, "--verbose=1", "--no-logs-no-support"}
+	dArgs = append(dArgs, nodeDaemonModeArgs()...) // Windows non-admin: per-user pipe
 	if tun {
 		dArgs = append(dArgs, "--tun="+nodeTunName(runtime.GOOS))
 	} else {
@@ -547,6 +581,18 @@ func nodeRunDaemonOnce(exe, stateDir, logDir string, env []string, tun bool) err
 				authKey = k
 				loginServer = ls
 			}
+		}
+	}
+
+	// Chót cùng: pre-auth key gõ tay (`authkey = ...` trong node.conf). Chỉ
+	// dùng khi hai cách trên (api-center) không có, và chỉ khi daemon THẬT SỰ
+	// cần đăng nhập — một node đã đăng nhập không cần, nên không đụng tới nó.
+	// Dành cho máy chạy bằng SYSTEM (`install-service`): không có desktop để mở
+	// link OIDC, nên cần cách đăng nhập không cần trình duyệt.
+	if authKey == "" && nodeAuthKey != "" {
+		if st := nodeBackendState(exe); st == "NeedsLogin" || st == "NoState" {
+			authKey = nodeAuthKey
+			log.Printf("node: dùng authkey từ node.conf để đăng nhập (không cần mở trình duyệt)")
 		}
 	}
 
@@ -629,6 +675,13 @@ func nodeEnsureAutostart(exe string) {
 	if runtime.GOOS != "windows" {
 		return // Linux: dùng `<exe> install` (systemd user unit)
 	}
+	if nodeIsServiceExe(exe) {
+		return // bản SYSTEM: task TailscaleNodeService đã lo khởi động
+	}
+	if !nodeIsElevated() {
+		nodeEnsureUserAutostart(exe) // bản proxy chạy bằng quyền user
+		return
+	}
 	existed := exec.Command("schtasks", "/Query", "/TN", nodeAutostartTaskName).Run() == nil
 	out, err := exec.Command("schtasks", nodeAutostartArgs(exe)...).CombinedOutput()
 	if err != nil {
@@ -650,6 +703,14 @@ func nodeInstall() {
 	}
 	switch runtime.GOOS {
 	case "windows":
+		if !nodeIsElevated() {
+			// Plain user (proxy exe): HKCU Run, no admin needed.
+			if err := nodeSetUserRun(exe); err != nil {
+				log.Fatalf("install: write HKCU Run: %v", err)
+			}
+			log.Printf("node: autostart installed for this user (HKCU Run '%s'). For start at boot as SYSTEM: `%s install-service` (admin once).", nodeUserRunValue, exe)
+			return
+		}
 		// Scheduled task at logon, highest privileges (no UAC prompt at start).
 		c := exec.Command("schtasks", nodeAutostartArgs(exe)...)
 		c.Stdout, c.Stderr = os.Stdout, os.Stderr
@@ -719,6 +780,7 @@ func nodeUninstall() {
 		} else {
 			log.Printf("node: autostart removed (Task Scheduler task 'TailscaleNode' deleted).")
 		}
+		nodeDeleteUserRun()
 		// Best-effort: stop any daemon still holding the LocalAPI pipe.
 		nodeKillConflicting()
 	case "darwin":
@@ -757,6 +819,21 @@ func nodeStop() {
 	_ = c.Run()
 	nodeKillConflicting()
 	log.Printf("node: stopped (daemon exited, VPN routes removed).")
+}
+
+// nodeHTTPClient trả về một http.Client cho các cuộc gọi HTTP của CHÍNH
+// launcher (enroll, dò bản cập nhật, báo cáo số liệu — không phải daemon con,
+// daemon tự đọc proxy.conf qua tshttpproxy nội bộ của nó). Dùng chung một hàm
+// thay vì để mỗi &http.Client{} dùng Transport mặc định (bỏ qua proxy.conf,
+// chỉ theo HTTP_PROXY/HTTPS_PROXY trong env của launcher — máy chạy bằng
+// SYSTEM thường không có hai biến đó, dù user đã đặt cho máy mình, nên các
+// cuộc gọi này gọi thẳng ra ngoài và bị proxy công ty chặn trong khi daemon,
+// đọc đúng proxy.conf, vẫn kết nối được).
+func nodeHTTPClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: &http.Transport{Proxy: tshttpproxy.ProxyFromEnvironment},
+	}
 }
 
 // nodeLoadConfig reads an optional node.conf next to the exe and overrides the
@@ -802,6 +879,8 @@ func nodeLoadConfig(dir string) {
 				case "on", "true", "1", "yes", "y":
 					nodeAcceptRoutes = true
 				}
+			case "authkey", "auth_key", "auth-key":
+				nodeAuthKey = v // không log giá trị này ở đâu khác trong code
 			}
 		}
 		log.Printf("node: loaded config %s (control=%s)", name, nodeLoginServer)
@@ -853,7 +932,7 @@ func nodeRuntimePollLoop(exe, initialRoutes string) {
 	hostname, _ := os.Hostname() // display hint for the folder-share status report
 	log.Printf("node: runtime poll: starting (dashboard=%s mac=%s, every %s)", nodeMetricsURL, mac, nodeRuntimePollInterval)
 
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := nodeHTTPClient(5 * time.Second)
 	lastRoutes := initialRoutes
 	lastReloadAt := ""
 	consecutiveFails := 0
@@ -1060,7 +1139,7 @@ func nodeRegisterDeviceIdentity(exe string) {
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := nodeHTTPClient(5 * time.Second)
 	resp, err := client.Do(req)
 	if err != nil {
 		log.Printf("node: device-register: request failed: %v", err)

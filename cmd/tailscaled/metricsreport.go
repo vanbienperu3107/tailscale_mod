@@ -78,7 +78,7 @@ func runMetricsReporter(logf logger.Logf, lb *ipnlocal.LocalBackend, base, secre
 	// silently-degraded data too.
 	var mac macResolver
 	var post reportPostState
-	client := &http.Client{Timeout: metricsHTTPTimeout}
+	client := nodeHTTPClient(metricsHTTPTimeout)
 	t := time.NewTicker(metricsReportInterval)
 	defer t.Stop()
 	// Ports/mode/routes are fixed for the life of the process (baked at build

@@ -21,6 +21,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"os/user"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -4981,13 +4982,28 @@ func (b *LocalBackend) State() ipn.State {
 func (b *LocalBackend) CheckIPNConnectionAllowed(actor ipnauth.Actor) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.pm.CurrentUserID() == "" {
-		// There's no "current user" yet; allow the connection.
-		return nil
-	}
 	// Always allow Windows SYSTEM user to connect,
 	// even if Tailscale is currently being used by another user.
 	if actor.IsLocalSystem() {
+		return nil
+	}
+	// Mod: when tailscaled itself runs as SYSTEM (the `install-service`
+	// deployment), treat the machine as SYSTEM's server-mode machine from the
+	// very first connection, even before b.pm.CurrentUserID() is ever pinned.
+	// SYSTEM's own `up`/enroll calls never call SetCurrentUser (see
+	// ipnserver.addActiveHTTPRequest), so CurrentUserID() stays "" forever;
+	// without this check, the "no current user yet" branch below would let
+	// the first OTHER Windows user's connection (e.g. a plain `status`
+	// check) silently become the "current user", which makes
+	// resolveBestProfileLocked look up their own (non-existent) profile and
+	// disconnect the tunnel SYSTEM just enrolled.
+	const windowsSystemUID = ipn.WindowsUserID("S-1-5-18")
+	if processUserID() == windowsSystemUID && actor.UserID() != windowsSystemUID {
+		return fmt.Errorf("Tailscale running in server mode (SYSTEM); connection from %q not allowed",
+			b.tryLookupUserName(string(actor.UserID())))
+	}
+	if b.pm.CurrentUserID() == "" {
+		// There's no "current user" yet; allow the connection.
 		return nil
 	}
 
@@ -4997,6 +5013,13 @@ func (b *LocalBackend) CheckIPNConnectionAllowed(actor ipnauth.Actor) error {
 	}
 	if uid == b.pm.CurrentUserID() {
 		// The connection is from the current user; allow it.
+		return nil
+	}
+	// Mod: also allow the user tailscaled itself runs as, like SYSTEM above.
+	// A node daemon started by a plain user (--windows-mode=dev) may load
+	// state whose profile belongs to the admin who ran it elevated before;
+	// without this its own user's CLI (status, up) is rejected forever.
+	if uid == processUserID() {
 		return nil
 	}
 
@@ -5011,6 +5034,16 @@ func (b *LocalBackend) CheckIPNConnectionAllowed(actor ipnauth.Actor) error {
 		reason, b.tryLookupUserName(string(b.pm.CurrentUserID())),
 		b.tryLookupUserName(string(uid)))
 }
+
+// processUserID returns the user ID (the SID on Windows) that this process
+// runs as, or "" if unknown. A var so tests can stub it.
+var processUserID = sync.OnceValue(func() ipn.WindowsUserID {
+	u, err := user.Current()
+	if err != nil {
+		return ""
+	}
+	return ipn.WindowsUserID(u.Uid)
+})
 
 // tryLookupUserName tries to look up the username for the uid.
 // It returns the username on success, or the UID on failure.

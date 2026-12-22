@@ -331,7 +331,7 @@ func nodeAutoEnroll(exe string, cfgPath string, cfg nodeXMLConfig) (authKey, log
 		log.Printf("node: autologin: backend state %q — already logged in, skipping enrollment", state)
 		return "", "", nil
 	}
-	client := &http.Client{Timeout: 30 * time.Second}
+	client := nodeHTTPClient(30 * time.Second)
 	return nodeEnroll(client, cfgPath, cfg)
 }
 
@@ -354,7 +354,7 @@ func nodeProbeEnroll(cfgPath string, cfg nodeXMLConfig) (authKey, loginServer st
 		log.Printf("node: probe-enroll: skipped (%v)", err)
 		return "", ""
 	}
-	client := &http.Client{Timeout: 30 * time.Second}
+	client := nodeHTTPClient(30 * time.Second)
 	return nodeProbeEnrollWith(client, cfgPath, cfg, mac, salt, hostname)
 }
 
@@ -426,7 +426,7 @@ func nodeEnrollDebug(dir string) {
 		fmt.Fprintf(os.Stderr, "enroll: %v\n", err)
 		os.Exit(1)
 	}
-	client := &http.Client{Timeout: 30 * time.Second}
+	client := nodeHTTPClient(30 * time.Second)
 	outcome, resp, oerr := nodeEnrollOnce(client, cfg.APICenter,
 		nodeEnrollRequest{Mac: mac, Salt: salt, Hostname: hostname, Token: cfg.DeviceToken})
 	fmt.Printf("api-center: %s\noutcome:    %s\n", cfg.APICenter, outcome)

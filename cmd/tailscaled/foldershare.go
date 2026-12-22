@@ -1086,7 +1086,7 @@ func nodeBrowsePollLoop() {
 	if mac == "" {
 		return
 	}
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := nodeHTTPClient(5 * time.Second)
 	t := time.NewTicker(nodeBrowsePollInterval)
 	defer t.Stop()
 	for {
@@ -1259,7 +1259,7 @@ func nodeReportFolderShareStatus(base, mac, hostname string, shares []nodeShareS
 	if authValue := dashboardSecretKnob(); authValue != "" {
 		req.Header.Set("X-Headscale-Secret", authValue)
 	}
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := nodeHTTPClient(5 * time.Second)
 	resp, err := client.Do(req)
 	if err != nil {
 		return err

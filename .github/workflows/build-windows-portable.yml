@@ -123,7 +123,17 @@ jobs:
           build="${{ github.run_number }}"
           mkdir -p dist build/node
 
-          # Make the WINDOWS node exes require Administrator so double-clicking
+          upd="-X main.nodeVersion=$ver -X main.nodeBuild=$build"
+
+          # PROXY (Windows) is built FIRST, with the repo's default asInvoker
+          # manifest: it runs userspace, so it needs no admin at all. Launched by
+          # a plain user its daemon listens on a per-user pipe
+          # (--windows-mode=dev); `<exe> install-service` (admin once) makes it
+          # run as SYSTEM at boot instead. See cmd/tailscaled/nodeservice.go.
+          EXTRA_LDFLAGS="-s -w -X main.nodeMode=proxy $upd -X main.nodeVariant=proxy" GOOS=windows GOARCH=amd64 CGO_ENABLED=0 \
+            sh ./build_dist.sh --box -o "build/node/tailscale-node-proxy.exe" tailscale.com/cmd/tailscaled
+
+          # Make the other WINDOWS node exes require Administrator so double-clicking
           # elevates ONCE (one UAC prompt) and the forked daemon child inherits
           # admin to create the LocalAPI pipe — no runtime self-relaunch.
           # cmd/tailscaled already ships manifest_windows_amd64.syso (asInvoker);
@@ -141,11 +151,8 @@ jobs:
           # .bat / .vbs clutter; metrics is built into the daemon.
           # Nhúng version/build/variant để auto-update biết binary hiện tại là
           # gì (variant khớp asset name server tra ở /api/client/latest).
-          upd="-X main.nodeVersion=$ver -X main.nodeBuild=$build"
-          for v in proxy portable; do
-            EXTRA_LDFLAGS="-s -w -X main.nodeMode=$v $upd -X main.nodeVariant=$v" GOOS=windows GOARCH=amd64 CGO_ENABLED=0 \
-              sh ./build_dist.sh --box -o "build/node/tailscale-node-$v.exe" tailscale.com/cmd/tailscaled
-          done
+          EXTRA_LDFLAGS="-s -w -X main.nodeMode=portable $upd -X main.nodeVariant=portable" GOOS=windows GOARCH=amd64 CGO_ENABLED=0 \
+            sh ./build_dist.sh --box -o "build/node/tailscale-node-portable.exe" tailscale.com/cmd/tailscaled
           EXTRA_LDFLAGS="-s -w -X main.nodeMode=portable $upd -X main.nodeVariant=linux-amd64" GOOS=linux GOARCH=amd64 CGO_ENABLED=0 \
             sh ./build_dist.sh --box -o "build/node/tailscale-node-linux-amd64" tailscale.com/cmd/tailscaled
 
@@ -200,6 +207,11 @@ jobs:
           mkdir -p "dist/${proxy}"
           cp "build/node/tailscale-node-proxy.exe" "dist/${proxy}/tailscale-node-proxy.exe"
           cp release/windows-portable/proxy.conf    "dist/${proxy}/proxy.conf"
+          # node.conf: editable control host + (for `install-service`, which runs
+          # as SYSTEM and so always needs its own login) an optional authkey.
+          cp release/windows-portable/node.conf     "dist/${proxy}/node.conf"
+          # Scripts so an admin can install/remove the run-at-boot SYSTEM mode.
+          cp release/windows-node-proxy/*.bat       "dist/${proxy}/"
           ( cd dist && zip -rq "${proxy}.zip" "${proxy}" )
 
           # --- Full-VPN installer (unchanged: registers the tailscaled service) ---
@@ -382,7 +394,7 @@ jobs:
           Single-file "node" builds — just run the one file (no gost / PAC / .bat):
           - **tailscale-node-vpn-windows-amd64-*.exe** (or the matching **.zip** with an editable `node.conf`) — dual-mode node with **wintun.dll embedded**. `<exe>` or `<exe> tun`/`vpn` = **real VPN interface** (OS `ping` + all apps route via the tailnet); `<exe> userspace` = SOCKS5 mode. `<exe> install`/`uninstall` = add/remove autostart; `<exe> stop` = down. One file, one UAC. **No phone-home**: logtail disabled (`--no-logs-no-support`), so it talks only to your host. Accepts advertised subnet routes (itop/proxy LAN) by default like the stock client — the OS keeps your local /24 more specific than a broad advertised /8, so internet stays up; set `accept_routes = off` in `node.conf` if a machine truly overlaps. Drop a **`node.conf`** next to the exe to change the control host / toggle routes without rebuilding. Trimmed of unused components (SSH/Taildrop/webclient/systray/kube/tpm/…) — Taildrive is kept, driving per-PC folder sharing from the dashboard.
           - **tailscale-node-portable-windows-amd64-*.exe** — plain userspace node. Double-click to run; connectivity via `<exe> ping` / SOCKS5 `127.0.0.1:7654`. Same `install`/`uninstall`/`stop`/CLI verbs (no embedded wintun, so no TUN).
-          - **tailscale-node-proxy-windows-amd64-*.zip** — corp/proxy node (integrated HTTP proxy, advertises LAN, forces DERP). Ships with an editable `proxy.conf` (corp upstream proxy) next to the exe.
+          - **tailscale-node-proxy-windows-amd64-*.zip** — corp/proxy node (integrated HTTP proxy, advertises LAN, forces DERP). Ships with an editable `proxy.conf` (corp upstream proxy) next to the exe. **Không cần quyền admin**: user thường bấm đúp là chạy (không hỏi UAC), tự bật lại khi user đó đăng nhập. Muốn chạy từ lúc bật máy, không phụ thuộc ai đăng nhập: admin chạy `<exe> install-service` MỘT lần (chép vào `Program Files\\TailscaleNode`, chạy bằng SYSTEM); gỡ bằng `<exe> uninstall-service`.
           - **tailscale-node-linux-amd64-*** — Linux node. Userspace by default; `<exe> tun` (or `TS_NODE_TUN=full`) for a real kernel TUN (needs root).
           - **tailscale-node-vpn-darwin-arm64-*** — macOS Apple Silicon (M1/M2/M3) node, dòng lệnh, không có app menu-bar. Mặc định VPN thật (utun) nên chạy bằng `sudo <bin>`; lần chạy đầu tự đăng ký LaunchDaemon để Mac tự khởi động node. `<bin> userspace` = SOCKS5 không cần root; `sudo <bin> uninstall` gỡ autostart. Cùng bộ lệnh `status`/`ping`/`up`/`down`. **Không ký/notarize**: tải bằng `curl -L -o ...` rồi `chmod +x` để không dính quarantine của Gatekeeper (tải bằng Safari thì phải `xattr -d com.apple.quarantine <bin>`).
 

@@ -170,7 +170,7 @@ func nodeFetchLatest(base, secret, mac string) (*nodeLatest, error) {
 	if secret != "" {
 		req.Header.Set("X-Headscale-Secret", secret)
 	}
-	client := &http.Client{Timeout: 15 * time.Second}
+	client := nodeHTTPClient(15 * time.Second)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -208,7 +208,7 @@ func nodeDownloadSwap(exe string, l *nodeLatest) error {
 }
 
 func nodeDownloadVerify(dlURL, dst, wantSha string) error {
-	client := &http.Client{Timeout: nodeUpdateHTTPTimeout}
+	client := nodeHTTPClient(nodeUpdateHTTPTimeout)
 	resp, err := client.Get(dlURL)
 	if err != nil {
 		return err
@@ -285,7 +285,7 @@ func nodeUpdateSignalPollLoop(exe string) {
 		return // not a versioned node build → self-update is a no-op anyway
 	}
 	mac := primaryMAC()
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := nodeHTTPClient(5 * time.Second)
 	secret := metricsReportSecret()
 	last := ""
 	seen := false
