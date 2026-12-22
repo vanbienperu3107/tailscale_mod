@@ -62,6 +62,15 @@ var (
 	// Override per-machine with `accept_routes = off` in node.conf if a machine's
 	// own network genuinely overlaps an advertised route.
 	nodeAcceptRoutes = true
+	// nodeAuthKey (`authkey = ...` in node.conf) is a manual fallback for a
+	// machine with no interactive desktop to complete OIDC login on — notably
+	// `install-service` (runs as SYSTEM): Windows ties a login to the Windows
+	// account that made it, so SYSTEM always needs its OWN login, copied state
+	// from a user-run login notwithstanding. Used once per `up` attempt while
+	// the daemon still needs login (never logged, in case it is a reusable
+	// key); autologin/opportunistic-adopt (api-center) take priority when
+	// configured, since those need no manually-managed key at all.
+	nodeAuthKey = ""
 )
 
 const (
@@ -565,6 +574,18 @@ func nodeRunDaemonOnce(exe, stateDir, logDir string, env []string, tun bool) err
 		}
 	}
 
+	// Chót cùng: pre-auth key gõ tay (`authkey = ...` trong node.conf). Chỉ
+	// dùng khi hai cách trên (api-center) không có, và chỉ khi daemon THẬT SỰ
+	// cần đăng nhập — một node đã đăng nhập không cần, nên không đụng tới nó.
+	// Dành cho máy chạy bằng SYSTEM (`install-service`): không có desktop để mở
+	// link OIDC, nên cần cách đăng nhập không cần trình duyệt.
+	if authKey == "" && nodeAuthKey != "" {
+		if st := nodeBackendState(exe); st == "NeedsLogin" || st == "NoState" {
+			authKey = nodeAuthKey
+			log.Printf("node: dùng authkey từ node.conf để đăng nhập (không cần mở trình duyệt)")
+		}
+	}
+
 	upArgs := []string{"up", acceptFlag, "--login-server=" + loginServer}
 	if authKey != "" {
 		upArgs = append(upArgs, "--auth-key="+authKey) // used once, never stored
@@ -833,6 +854,8 @@ func nodeLoadConfig(dir string) {
 				case "on", "true", "1", "yes", "y":
 					nodeAcceptRoutes = true
 				}
+			case "authkey", "auth_key", "auth-key":
+				nodeAuthKey = v // không log giá trị này ở đâu khác trong code
 			}
 		}
 		log.Printf("node: loaded config %s (control=%s)", name, nodeLoginServer)
